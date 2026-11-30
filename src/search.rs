@@ -139,11 +139,18 @@ fn alias_name(alias: &str, mode: MatchMode, keyword: &str) -> Clause {
     compare(&format!("{alias}.name"), mode, keyword)
 }
 
+/// 歌曲的标签字段：歌曲自身标签 + 所属专辑标签（专辑标签对歌曲继承）。
 fn track_tag(mode: MatchMode, keyword: &str) -> Clause {
-    exists(
-        "SELECT 1 FROM track_tags st WHERE st.track_id = t.id",
-        alias_name("st", mode, keyword),
-    )
+    Clause::or(vec![
+        exists(
+            "SELECT 1 FROM track_tags st WHERE st.track_id = t.id",
+            alias_name("st", mode, keyword),
+        ),
+        exists(
+            "SELECT 1 FROM album_tags at WHERE at.album_id = al.id",
+            alias_name("at", mode, keyword),
+        ),
+    ])
 }
 
 fn album_tag(mode: MatchMode, keyword: &str) -> Clause {
@@ -168,7 +175,7 @@ fn track_artist(mode: MatchMode, keyword: &str) -> Clause {
 }
 
 /// 歌曲：默认跨歌曲名 / 专辑名 / 专辑主艺人 / 专辑标签 / 歌曲标签 / 歌曲艺人。
-/// 指定 field 时只看该字段；`tag` 走关联表。
+/// 指定 field 时只看该字段；`tag` = 歌曲标签 ∪ 所属专辑标签。
 pub fn track_clause(field: Option<Field>, mode: MatchMode, keyword: &str) -> Clause {
     match field {
         Some(Field::Title) => compare("t.title", mode, keyword),
@@ -178,7 +185,7 @@ pub fn track_clause(field: Option<Field>, mode: MatchMode, keyword: &str) -> Cla
             compare("t.title", mode, keyword),
             compare("al.title", mode, keyword),
             album_main_artist(mode, keyword),
-            album_tag(mode, keyword),
+            // 专辑标签已含在 track_tag 的继承里，不重复 EXISTS。
             track_tag(mode, keyword),
             track_artist(mode, keyword),
         ]),
@@ -369,6 +376,7 @@ pub fn tokenize(keyword: &str) -> Vec<String> {
 }
 
 /// 歌曲：标题与歌曲标签权重最高，专辑名 / 专辑标签 / 艺人名次之。
+/// 标签字段同时吃歌曲自身标签与所属专辑标签，专辑标签权重略低。
 pub fn track_score(track: &str, album: &str, field: Option<Field>, keyword: &str) -> ScoreExpr {
     let tokens = tokenize(keyword);
     let mut builder = ScoreBuilder::new();
@@ -388,15 +396,15 @@ pub fn track_score(track: &str, album: &str, field: Option<Field>, keyword: &str
                 50,
                 &pattern,
             );
-        }
-        if broad {
-            builder.contains(&format!("{album}.title"), 30, &pattern);
             builder.exists(
                 &format!("SELECT 1 FROM album_tags at WHERE at.album_id = {album}.id"),
                 "at.name",
                 45,
                 &pattern,
             );
+        }
+        if broad {
+            builder.contains(&format!("{album}.title"), 30, &pattern);
             builder.exists(
                 &format!(
                     "SELECT 1 FROM track_artists ta JOIN artists aa ON aa.id = ta.artist_id \
@@ -422,6 +430,12 @@ pub fn track_score(track: &str, album: &str, field: Option<Field>, keyword: &str
             &format!("SELECT 1 FROM track_tags st WHERE st.track_id = {track}.id"),
             "st.name",
             150,
+            keyword,
+        );
+        builder.exists_equals(
+            &format!("SELECT 1 FROM album_tags at WHERE at.album_id = {album}.id"),
+            "at.name",
+            120,
             keyword,
         );
     }

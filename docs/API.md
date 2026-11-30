@@ -1,6 +1,6 @@
 # Guobeng Music Server API 文档
 
-> 版本：2.5.0 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
+> 版本：2.6.0 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
 >
 > 音乐库层级：**艺人 Artist → 专辑 Album → 歌曲 Track**；歌词以 LRC 文本保存在歌曲上。
 > 前端服务只通过本文档的 JSON API 访问后端；安卓端同样直接调用这些接口。
@@ -219,7 +219,8 @@
 }
 ```
 
-`tags` 是歌曲自己的标签（`track_tags`），与专辑标签相互独立，可同时参与搜索。
+`tags` 是歌曲自己的标签（`track_tags`），与专辑标签在存储上相互独立；
+搜索歌曲的 `tag` 字段时，所属专辑的标签会作为继承标签一并匹配（见 §6）。
 
 `artists` 是歌曲的参与艺人（按录入顺序），合作曲会有多项；老数据没有关联时为空数组，
 此时展示层回退到 `album.artist`。写入时用 `artist_ids` 指定，服务端按顺序建立关联。
@@ -278,7 +279,7 @@ JSON 接口直接传数组。歌曲与艺人是独立关联表（`track_artists`
 **按艺人筛选**：`GET /tracks?artist_id=X` 现在同时命中「专辑属于 X」和「歌曲关联了 X」的曲目，
 两个条件取并集，不会重复返回同一首。`q` 默认走分词加权检索，覆盖歌曲名、专辑名、
 专辑主艺人、专辑标签、歌曲标签与歌曲关联的艺人名，按相关度排序；
-一个词都没命中时退回默认列表。
+一个词都没命中时退回默认列表。显式传 `field=tag` 时匹配「歌曲自身标签 ∪ 所属专辑标签」。
 
 **上传限制**：音频 `mp3/flac/wav/m4a/aac/ogg/opus`，单个最大 **1GB**。
 `order_index` 缺省追加到末尾；显式指定时在该位置插入，其余歌曲顺序自动后移/压实。
@@ -313,7 +314,7 @@ JSON 接口直接传数组。歌曲与艺人是独立关联表（`track_artists`
 | scope | field | 实际比较的列 |
 |---|---|---|
 | `track` | `title` | `tracks.title` |
-| `track` | `tag` | `track_tags.name` |
+| `track` | `tag` | `track_tags.name` ∪ 所属专辑的 `album_tags.name` |
 | `album` | `title` | `albums.title` |
 | `album` | `description` | `albums.description` |
 | `album` | `tag` | `album_tags.name` |
@@ -336,6 +337,11 @@ JSON 接口直接传数组。歌曲与艺人是独立关联表（`track_artists`
 `exact` / `contains` 都不区分大小写（ASCII；中文本身无大小写），与 SQLite `LIKE` 的默认行为一致。
 这两者不受上述宽松逻辑影响，仍然严格匹配、零命中就是零条。
 
+**歌曲标签继承专辑标签**：`scope=track` 的 `field=tag` 不是只看 `track_tags`，
+而是「歌曲自身标签 ∪ 所属专辑标签」。三种 `match` 都生效，给专辑打标签后立即能被歌曲搜到，
+不需要给每首歌重复写一遍；fuzzy 计分时歌曲自身标签 50 / 专辑标签 45，整串等于时
+歌曲自身 +150 / 专辑继承 +120，同一标签下歌曲自身标签排在继承标签之前。
+
 `field` 留空时的默认字段集合：
 
 - `track`：歌曲名、专辑名、专辑主艺人、专辑标签、歌曲标签、歌曲艺人；
@@ -355,6 +361,7 @@ GET /api/v1/search?q=流行&scope=album&field=tag&match=contains
 GET /api/v1/search?q=独立&scope=artist&field=bio
 GET /api/v1/search?q=番剧第2季          # 分词后分别命中「番剧」「第2季」两个标签
 GET /api/v1/search?q=番剧 OP 第2季     # 空格分隔的多词查询
+GET /api/v1/search?q=番剧&scope=track&field=tag&match=contains   # 歌曲标签 ∪ 专辑继承标签
 ```
 
 `/tracks`、`/albums`、`/artists` 也接受同样的 `field` 与 `match`，与 `/search` 共用同一份
