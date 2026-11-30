@@ -97,47 +97,73 @@ fn build_filter(alias: &str, query: &AlbumQuery, search: Option<crate::search::C
     AlbumFilter { sql, params }
 }
 
-/// fuzzy 宽松检索：分词加权、按分数倒序；零命中返回 `None`。
+/// fuzzy 候选行：只取排序需要的文本。
+#[derive(sqlx::FromRow)]
+struct AlbumCandidate {
+    id: i64,
+    title: String,
+    description: String,
+    album_tags: String,
+    artist_names: String,
+}
+
+/// fuzzy 检索：标题优先、标签等次要字段其次；低于匹配率下限的直接丢弃。
 async fn query_albums_relaxed(
     state: &AppState,
     pagination: Pagination,
     query: &AlbumQuery,
     field: Option<crate::search::Field>,
     keyword: &str,
-) -> ApiResult<Option<Page<AlbumBrief>>> {
-    let score = crate::search::album_score("al2", field, keyword);
-    let filter = build_filter("al2", query, None);
-    let inner = format!("FROM albums al2 {}", filter.sql);
-
-    let count_sql = format!(
-        "SELECT COUNT(*) FROM (SELECT {} AS score {inner}) WHERE score > 0",
-        score.expr
-    );
-    let mut params: Vec<Param> = score.params.iter().cloned().map(Param::Text).collect();
-    params.extend(filter.params);
-    let total = bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &params)
-        .fetch_one(&state.db)
-        .await?;
-    if total == 0 {
-        return Ok(None);
+) -> ApiResult<Page<AlbumBrief>> {
+    let chars = crate::search::effective_chars(keyword);
+    if chars.is_empty() {
+        return Ok(Page::new(Vec::new(), 0, pagination.page, pagination.page_size));
     }
 
-    let page_sql = format!(
-        "{ALBUM_SELECT} JOIN (SELECT al2.id AS sid, {} AS score {inner}) s ON s.sid = al.id \
-         WHERE s.score > 0 ORDER BY s.score DESC, al.id DESC LIMIT ? OFFSET ?",
-        score.expr
+    let score = crate::search::album_score("al2", field, keyword);
+    let filter = build_filter("al2", query, None);
+    let sql = format!(
+        "SELECT al2.id AS id, al2.title AS title, COALESCE(al2.description, '') AS description,
+                COALESCE((SELECT group_concat(name, ' ') FROM album_tags WHERE album_id = al2.id), '') AS album_tags,
+                COALESCE((SELECT group_concat(a.name, ' ') FROM album_artists aa
+                          JOIN artists a ON a.id = aa.artist_id
+                          WHERE aa.album_id = al2.id), '') AS artist_names
+         FROM albums al2 {} AND ({}) > 0
+         ORDER BY al2.id DESC LIMIT {}",
+        filter.sql,
+        score.expr,
+        crate::search::MAX_CANDIDATES
     );
-    let mut page_params = params;
-    page_params.push(Param::Int(pagination.page_size));
-    page_params.push(Param::Int(pagination.offset()));
-    let rows = bind_all(sqlx::query_as::<_, AlbumRow>(&page_sql), &page_params)
+    let mut params = filter.params;
+    params.extend(score.params.iter().cloned().map(Param::Text));
+    let rows = bind_all(sqlx::query_as::<_, AlbumCandidate>(&sql), &params)
         .fetch_all(&state.db)
         .await?;
 
-    let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+    let mut ranked: Vec<(crate::search::Rank, i64)> = Vec::new();
+    for row in rows {
+        let secondary = match field {
+            Some(crate::search::Field::Description) => row.description.clone(),
+            Some(crate::search::Field::Tag) => row.album_tags.clone(),
+            _ => format!("{} {} {}", row.description, row.album_tags, row.artist_names),
+        };
+        if let Some(rank) = crate::search::rank(&chars, field, &row.title, &secondary) {
+            ranked.push((rank, row.id));
+        }
+    }
+    ranked.sort_by(|a, b| a.0.order(&b.0).then(b.1.cmp(&a.1)));
+
+    let total = ranked.len() as i64;
+    let start = pagination.offset().max(0) as usize;
+    let ids: Vec<i64> = ranked
+        .iter()
+        .skip(start)
+        .take(pagination.page_size.max(0) as usize)
+        .map(|(_, id)| *id)
+        .collect();
     let albums = hydrate::albums_brief(&state.db, &ids).await?;
     let items = ids.iter().filter_map(|id| albums.get(id).cloned()).collect();
-    Ok(Some(Page::new(items, total, pagination.page, pagination.page_size)))
+    Ok(Page::new(items, total, pagination.page, pagination.page_size))
 }
 
 pub(crate) async fn query_albums(
@@ -149,12 +175,10 @@ pub(crate) async fn query_albums(
     let mode = crate::search::parse_match(query.match_mode.as_deref())?;
     let keyword = query.q.trim().to_string();
 
-    let mut apply_keyword = !keyword.is_empty();
+    let apply_keyword = !keyword.is_empty();
     if apply_keyword && mode == crate::search::MatchMode::Fuzzy {
-        if let Some(page) = query_albums_relaxed(state, pagination, &query, field, &keyword).await? {
-            return Ok(page);
-        }
-        apply_keyword = false;
+        // 空结果就是空结果，不再退回默认列表。
+        return query_albums_relaxed(state, pagination, &query, field, &keyword).await;
     }
 
     let search = if apply_keyword {

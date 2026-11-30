@@ -44,45 +44,52 @@ fn briefs(rows: &[ArtistRow]) -> Vec<ArtistBrief> {
     rows.iter().map(ArtistBrief::from).collect()
 }
 
-/// fuzzy 宽松检索：分词加权、按分数倒序；零命中返回 `None`。
+/// fuzzy 检索：名称优先、简介其次；低于匹配率下限的直接丢弃。
 async fn query_artists_relaxed(
     state: &AppState,
     pagination: Pagination,
     field: Option<crate::search::Field>,
     keyword: &str,
-) -> ApiResult<Option<Page<ArtistBrief>>> {
-    let score = crate::search::artist_score("ar2", field, keyword);
-    let count_sql = format!(
-        "SELECT COUNT(*) FROM (SELECT {} AS score FROM artists ar2) WHERE score > 0",
-        score.expr
-    );
-    let params: Vec<Param> = score.params.iter().cloned().map(Param::Text).collect();
-    let total = bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &params)
-        .fetch_one(&state.db)
-        .await?;
-    if total == 0 {
-        return Ok(None);
+) -> ApiResult<Page<ArtistBrief>> {
+    let chars = crate::search::effective_chars(keyword);
+    if chars.is_empty() {
+        return Ok(Page::new(Vec::new(), 0, pagination.page, pagination.page_size));
     }
 
+    let score = crate::search::artist_score("ar", field, keyword);
     let sql = format!(
-        "{ARTIST_SELECT} JOIN (SELECT ar2.id AS sid, {} AS score FROM artists ar2) s \
-         ON s.sid = ar.id WHERE s.score > 0 \
-         ORDER BY s.score DESC, ar.id DESC LIMIT ? OFFSET ?",
-        score.expr
+        "{ARTIST_SELECT} WHERE ({}) > 0 ORDER BY ar.id DESC LIMIT {}",
+        score.expr,
+        crate::search::MAX_CANDIDATES
     );
-    let mut page_params = params;
-    page_params.push(Param::Int(pagination.page_size));
-    page_params.push(Param::Int(pagination.offset()));
-    let rows = bind_all(sqlx::query_as::<_, ArtistRow>(&sql), &page_params)
+    let params: Vec<Param> = score.params.iter().cloned().map(Param::Text).collect();
+    let rows = bind_all(sqlx::query_as::<_, ArtistRow>(&sql), &params)
         .fetch_all(&state.db)
         .await?;
 
-    Ok(Some(Page::new(
-        briefs(&rows),
+    let mut ranked: Vec<(crate::search::Rank, &ArtistRow)> = Vec::new();
+    for row in &rows {
+        let secondary = row.bio.clone().unwrap_or_default();
+        if let Some(rank) = crate::search::rank(&chars, field, &row.name, &secondary) {
+            ranked.push((rank, row));
+        }
+    }
+    ranked.sort_by(|a, b| a.0.order(&b.0).then(b.1.id.cmp(&a.1.id)));
+
+    let total = ranked.len() as i64;
+    let start = pagination.offset().max(0) as usize;
+    let page_rows: Vec<ArtistRow> = ranked
+        .iter()
+        .skip(start)
+        .take(pagination.page_size.max(0) as usize)
+        .map(|(_, row)| (*row).clone())
+        .collect();
+    Ok(Page::new(
+        briefs(&page_rows),
         total,
         pagination.page,
         pagination.page_size,
-    )))
+    ))
 }
 
 pub(crate) async fn query_artists(
@@ -95,12 +102,10 @@ pub(crate) async fn query_artists(
     let keyword = query.q.trim().to_string();
     let sort = query.sort.as_deref().unwrap_or("name");
 
-    let mut apply_keyword = !keyword.is_empty();
+    let apply_keyword = !keyword.is_empty();
     if apply_keyword && mode == crate::search::MatchMode::Fuzzy {
-        if let Some(page) = query_artists_relaxed(state, pagination, field, &keyword).await? {
-            return Ok(page);
-        }
-        apply_keyword = false;
+        // 空结果就是空结果，不再退回默认列表。
+        return query_artists_relaxed(state, pagination, field, &keyword).await;
     }
 
     let (filter, params) = if apply_keyword {

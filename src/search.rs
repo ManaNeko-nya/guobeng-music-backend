@@ -221,6 +221,102 @@ pub fn artist_clause(field: Option<Field>, mode: MatchMode, keyword: &str) -> Cl
     }
 }
 
+// ------------------------------ 匹配率与阈值 ------------------------------
+
+/// 标题覆盖率达到该比例即进入第一梯队。
+pub const TITLE_THRESHOLD: f64 = 0.60;
+/// 标签等次要字段覆盖率达到该比例即进入第二梯队。
+pub const SECONDARY_THRESHOLD: f64 = 0.50;
+/// 低于该比例一律不返回（八竿子打不着）。
+pub const MIN_RATE: f64 = 0.10;
+/// 单次检索参与内存排序的候选上限，超出按 id 倒序截断。
+pub const MAX_CANDIDATES: i64 = 5000;
+
+/// 查询的有效字符：去空白与标点、转小写、去重。中文按单字计。
+pub fn effective_chars(keyword: &str) -> Vec<char> {
+    let mut chars: Vec<char> = Vec::new();
+    for ch in keyword.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() && !chars.contains(&ch) {
+            chars.push(ch);
+        }
+    }
+    chars
+}
+
+/// `text` 覆盖查询字符的比例：命中的不同字符数 / 查询字符数。
+pub fn coverage(chars: &[char], text: &str) -> f64 {
+    if chars.is_empty() {
+        return 0.0;
+    }
+    let pool: std::collections::HashSet<char> =
+        text.chars().flat_map(char::to_lowercase).collect();
+    let hit = chars.iter().filter(|ch| pool.contains(ch)).count();
+    hit as f64 / chars.len() as f64
+}
+
+/// 一个候选的梯队与匹配率。
+pub struct Rank {
+    /// 0 = 标题达阈值，1 = 次要字段达阈值，2 = 都未达阈值但过下限。
+    pub group: u8,
+    pub rate: f64,
+}
+
+impl Rank {
+    /// 梯队升序 → 匹配率降序 → id 倒序。
+    pub fn order(&self, other: &Rank) -> std::cmp::Ordering {
+        self.group.cmp(&other.group).then(
+            other
+                .rate
+                .partial_cmp(&self.rate)
+                .unwrap_or(std::cmp::Ordering::Equal),
+        )
+    }
+}
+
+/// 计算匹配率并判定梯队；低于下限返回 `None`。
+///
+/// `field` 为空时标题与次要字段都参与；指定字段时只看该字段。
+pub fn rank(chars: &[char], field: Option<Field>, title: &str, secondary: &str) -> Option<Rank> {
+    let title_rate = coverage(chars, title);
+    let secondary_rate = coverage(chars, secondary);
+    let (group, rate) = match field {
+        Some(Field::Title) | Some(Field::Name) => {
+            if title_rate < MIN_RATE {
+                return None;
+            }
+            if title_rate >= TITLE_THRESHOLD {
+                (0, title_rate)
+            } else {
+                (2, title_rate)
+            }
+        }
+        Some(_) => {
+            if secondary_rate < MIN_RATE {
+                return None;
+            }
+            if secondary_rate >= SECONDARY_THRESHOLD {
+                (1, secondary_rate)
+            } else {
+                (2, secondary_rate)
+            }
+        }
+        None => {
+            let best = title_rate.max(secondary_rate);
+            if best < MIN_RATE {
+                return None;
+            }
+            if title_rate >= TITLE_THRESHOLD {
+                (0, title_rate)
+            } else if secondary_rate >= SECONDARY_THRESHOLD {
+                (1, secondary_rate)
+            } else {
+                (2, best)
+            }
+        }
+    };
+    Some(Rank { group, rate })
+}
+
 // ------------------------------ fuzzy 加权评分 ------------------------------
 
 /// 分词上限。每个词在多个字段上各生成一条 LIKE，词越多单次查询越慢。

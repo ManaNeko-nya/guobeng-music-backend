@@ -506,7 +506,18 @@ pub(crate) struct TrackListQuery {
     pub sort: Option<String>,
 }
 
-/// fuzzy 宽松检索：分词加权、按分数倒序；零命中返回 `None`，由调用方退回默认列表。
+/// fuzzy 候选行：只取排序需要的文本，正文由 hydrate 按页补齐。
+#[derive(sqlx::FromRow)]
+struct TrackCandidate {
+    id: i64,
+    title: String,
+    album_title: String,
+    own_tags: String,
+    inherited_tags: String,
+    artist_names: String,
+}
+
+/// fuzzy 检索：标题优先、标签等次要字段其次；低于匹配率下限的直接丢弃。
 async fn query_tracks_relaxed(
     state: &AppState,
     pagination: Pagination,
@@ -514,23 +525,35 @@ async fn query_tracks_relaxed(
     query: &TrackListQuery,
     field: Option<crate::search::Field>,
     keyword: &str,
-) -> ApiResult<Option<Page<TrackWithAlbum>>> {
+) -> ApiResult<Page<TrackWithAlbum>> {
+    let chars = crate::search::effective_chars(keyword);
+    if chars.is_empty() {
+        return Ok(Page::new(Vec::new(), 0, pagination.page, pagination.page_size));
+    }
+
     let score = crate::search::track_score("t2", "al2", field, keyword);
     let visible = visible_album_clause("al2", user);
-    let mut inner = format!(
-        "FROM tracks t2 JOIN albums al2 ON al2.id = t2.album_id WHERE {}",
-        visible.sql
+    let mut sql = format!(
+        "SELECT t2.id AS id, t2.title AS title, al2.title AS album_title,
+                COALESCE((SELECT group_concat(name, ' ') FROM track_tags WHERE track_id = t2.id), '') AS own_tags,
+                COALESCE((SELECT group_concat(name, ' ') FROM album_tags WHERE album_id = al2.id), '') AS inherited_tags,
+                COALESCE((SELECT group_concat(a2.name, ' ') FROM track_artists ta
+                          JOIN artists a2 ON a2.id = ta.artist_id
+                          WHERE ta.track_id = t2.id), '') AS artist_names
+         FROM tracks t2 JOIN albums al2 ON al2.id = t2.album_id
+         WHERE {} AND ({}) > 0",
+        visible.sql, score.expr
     );
-    let mut inner_params: Vec<Param> =
-        visible.binds.iter().copied().map(Param::Int).collect();
+    let mut params: Vec<Param> = visible.binds.iter().copied().map(Param::Int).collect();
+    params.extend(score.params.iter().cloned().map(Param::Text));
 
     if let Some(album_id) = query.album_id {
-        inner.push_str(" AND t2.album_id = ?");
-        inner_params.push(Param::Int(album_id));
+        sql.push_str(" AND t2.album_id = ?");
+        params.push(Param::Int(album_id));
     }
     if let Some(artist_id) = query.artist_id {
-        inner.push_str(" AND t2.id IN (SELECT track_id FROM track_artists WHERE artist_id = ?)");
-        inner_params.push(Param::Int(artist_id));
+        sql.push_str(" AND t2.id IN (SELECT track_id FROM track_artists WHERE artist_id = ?)");
+        params.push(Param::Int(artist_id));
     }
     let fingerprint = query
         .md5
@@ -538,40 +561,46 @@ async fn query_tracks_relaxed(
         .map(|value| value.trim().to_ascii_lowercase())
         .unwrap_or_default();
     if !fingerprint.is_empty() {
-        inner.push_str(" AND t2.file_md5 = ?");
-        inner_params.push(Param::Text(fingerprint));
+        sql.push_str(" AND t2.file_md5 = ?");
+        params.push(Param::Text(fingerprint));
     }
+    sql.push_str(&format!(
+        " ORDER BY t2.id DESC LIMIT {}",
+        crate::search::MAX_CANDIDATES
+    ));
 
-    let count_sql = format!(
-        "SELECT COUNT(*) FROM (SELECT {} AS score {inner}) WHERE score > 0",
-        score.expr
-    );
-    let mut params: Vec<Param> = score.params.iter().cloned().map(Param::Text).collect();
-    params.extend(inner_params);
-    let total = bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &params)
-        .fetch_one(&state.db)
-        .await?;
-    if total == 0 {
-        return Ok(None);
-    }
-
-    let page_sql = format!(
-        "{TRACK_SELECT} JOIN albums al ON al.id = t.album_id \
-         JOIN (SELECT t2.id AS sid, {} AS score {inner}) s ON s.sid = t.id \
-         WHERE s.score > 0 ORDER BY s.score DESC, t.id DESC LIMIT ? OFFSET ?",
-        score.expr
-    );
-    let mut page_params = params;
-    page_params.push(Param::Int(pagination.page_size));
-    page_params.push(Param::Int(pagination.offset()));
-    let rows = bind_all(sqlx::query_as::<_, TrackRow>(&page_sql), &page_params)
+    let rows = bind_all(sqlx::query_as::<_, TrackCandidate>(&sql), &params)
         .fetch_all(&state.db)
         .await?;
 
-    let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+    let mut ranked: Vec<(crate::search::Rank, i64)> = Vec::new();
+    for row in rows {
+        let secondary = match field {
+            Some(crate::search::Field::Tag) => {
+                format!("{} {}", row.own_tags, row.inherited_tags)
+            }
+            _ => format!(
+                "{} {} {} {}",
+                row.album_title, row.own_tags, row.inherited_tags, row.artist_names
+            ),
+        };
+        if let Some(rank) = crate::search::rank(&chars, field, &row.title, &secondary) {
+            ranked.push((rank, row.id));
+        }
+    }
+    ranked.sort_by(|a, b| a.0.order(&b.0).then(b.1.cmp(&a.1)));
+
+    let total = ranked.len() as i64;
+    let start = pagination.offset().max(0) as usize;
+    let ids: Vec<i64> = ranked
+        .iter()
+        .skip(start)
+        .take(pagination.page_size.max(0) as usize)
+        .map(|(_, id)| *id)
+        .collect();
     let map = hydrate::tracks_with_album(&state.db, &ids).await?;
     let items = ids.iter().filter_map(|id| map.get(id).cloned()).collect();
-    Ok(Some(Page::new(items, total, pagination.page, pagination.page_size)))
+    Ok(Page::new(items, total, pagination.page, pagination.page_size))
 }
 
 pub(crate) async fn query_tracks(
@@ -584,15 +613,10 @@ pub(crate) async fn query_tracks(
     let mode = crate::search::parse_match(query.match_mode.as_deref())?;
     let keyword = query.q.trim().to_string();
 
-    let mut apply_keyword = !keyword.is_empty();
+    let apply_keyword = !keyword.is_empty();
     if apply_keyword && mode == crate::search::MatchMode::Fuzzy {
-        if let Some(page) =
-            query_tracks_relaxed(state, pagination, user, &query, field, &keyword).await?
-        {
-            return Ok(page);
-        }
-        // 一个词都没命中：忽略关键字，退回默认列表，避免客户端出现空白页。
-        apply_keyword = false;
+        // 空结果就是空结果，不再退回默认列表。
+        return query_tracks_relaxed(state, pagination, user, &query, field, &keyword).await;
     }
 
     let clause = visible_album_clause("al", user);
