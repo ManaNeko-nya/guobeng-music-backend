@@ -60,29 +60,29 @@ struct AlbumFilter {
     params: Vec<Param>,
 }
 
-fn build_filter(query: &AlbumQuery) -> ApiResult<AlbumFilter> {
-    let mut sql = String::from("WHERE al.is_public = 1");
+fn build_filter(alias: &str, query: &AlbumQuery, search: Option<crate::search::Clause>) -> AlbumFilter {
+    let mut sql = format!("WHERE {alias}.is_public = 1");
     let mut params = Vec::new();
 
-    let field = crate::search::parse_field(crate::search::Scope::Album, query.field.as_deref())?;
-    let mode = crate::search::parse_match(query.match_mode.as_deref())?;
-    let keyword = query.q.trim();
-    if !keyword.is_empty() {
-        let search = crate::search::album_clause(field, mode, keyword);
+    if let Some(search) = search {
         sql.push_str(" AND ");
         sql.push_str(&search.sql);
         params.extend(search.params.into_iter().map(Param::Text));
     }
     if let Some(artist_id) = query.artist_id {
-        sql.push_str(" AND al.id IN (SELECT album_id FROM album_artists WHERE artist_id = ?)");
+        sql.push_str(&format!(
+            " AND {alias}.id IN (SELECT album_id FROM album_artists WHERE artist_id = ?)"
+        ));
         params.push(Param::Int(artist_id));
     }
     if let Some(tag) = query.tag.as_deref().map(str::trim).filter(|tag| !tag.is_empty()) {
-        sql.push_str(" AND EXISTS (SELECT 1 FROM album_tags t WHERE t.album_id = al.id AND t.name = ?)");
+        sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM album_tags t WHERE t.album_id = {alias}.id AND t.name = ?)"
+        ));
         params.push(Param::Text(tag.to_string()));
     }
     if let Some(year) = query.year {
-        sql.push_str(" AND al.release_year = ?");
+        sql.push_str(&format!(" AND {alias}.release_year = ?"));
         params.push(Param::Int(year));
     }
     if let Some(album_type) = query
@@ -91,10 +91,53 @@ fn build_filter(query: &AlbumQuery) -> ApiResult<AlbumFilter> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        sql.push_str(" AND al.album_type = ?");
+        sql.push_str(&format!(" AND {alias}.album_type = ?"));
         params.push(Param::Text(album_type.to_string()));
     }
-    Ok(AlbumFilter { sql, params })
+    AlbumFilter { sql, params }
+}
+
+/// fuzzy 宽松检索：分词加权、按分数倒序；零命中返回 `None`。
+async fn query_albums_relaxed(
+    state: &AppState,
+    pagination: Pagination,
+    query: &AlbumQuery,
+    field: Option<crate::search::Field>,
+    keyword: &str,
+) -> ApiResult<Option<Page<AlbumBrief>>> {
+    let score = crate::search::album_score("al2", field, keyword);
+    let filter = build_filter("al2", query, None);
+    let inner = format!("FROM albums al2 {}", filter.sql);
+
+    let count_sql = format!(
+        "SELECT COUNT(*) FROM (SELECT {} AS score {inner}) WHERE score > 0",
+        score.expr
+    );
+    let mut params: Vec<Param> = score.params.iter().cloned().map(Param::Text).collect();
+    params.extend(filter.params);
+    let total = bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &params)
+        .fetch_one(&state.db)
+        .await?;
+    if total == 0 {
+        return Ok(None);
+    }
+
+    let page_sql = format!(
+        "{ALBUM_SELECT} JOIN (SELECT al2.id AS sid, {} AS score {inner}) s ON s.sid = al.id \
+         WHERE s.score > 0 ORDER BY s.score DESC, al.id DESC LIMIT ? OFFSET ?",
+        score.expr
+    );
+    let mut page_params = params;
+    page_params.push(Param::Int(pagination.page_size));
+    page_params.push(Param::Int(pagination.offset()));
+    let rows = bind_all(sqlx::query_as::<_, AlbumRow>(&page_sql), &page_params)
+        .fetch_all(&state.db)
+        .await?;
+
+    let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+    let albums = hydrate::albums_brief(&state.db, &ids).await?;
+    let items = ids.iter().filter_map(|id| albums.get(id).cloned()).collect();
+    Ok(Some(Page::new(items, total, pagination.page, pagination.page_size)))
 }
 
 pub(crate) async fn query_albums(
@@ -102,7 +145,24 @@ pub(crate) async fn query_albums(
     pagination: Pagination,
     query: AlbumQuery,
 ) -> ApiResult<Page<AlbumBrief>> {
-    let filter = build_filter(&query)?;
+    let field = crate::search::parse_field(crate::search::Scope::Album, query.field.as_deref())?;
+    let mode = crate::search::parse_match(query.match_mode.as_deref())?;
+    let keyword = query.q.trim().to_string();
+
+    let mut apply_keyword = !keyword.is_empty();
+    if apply_keyword && mode == crate::search::MatchMode::Fuzzy {
+        if let Some(page) = query_albums_relaxed(state, pagination, &query, field, &keyword).await? {
+            return Ok(page);
+        }
+        apply_keyword = false;
+    }
+
+    let search = if apply_keyword {
+        Some(crate::search::album_clause(field, mode, &keyword))
+    } else {
+        None
+    };
+    let filter = build_filter("al", &query, search);
     let count_sql = format!("SELECT COUNT(*) FROM albums al {}", filter.sql);
     let total = bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &filter.params)
         .fetch_one(&state.db)

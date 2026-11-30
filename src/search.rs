@@ -2,6 +2,9 @@
 //!
 //! 三个列表接口与统一 `/search` 共用这里的片段，保证同一关键字在各入口语义一致。
 //! 别名约定：歌曲 `t` + 专辑 `al`，专辑 `al`，艺人 `ar`。
+//!
+//! `exact` / `contains` 是严格条件；`fuzzy` 走本节末尾的分词加权评分，
+//! 由三个列表接口各自取回候选并按分数排序，零命中再退回默认列表。
 
 use crate::error::AppError;
 use crate::services::like_pattern;
@@ -209,4 +212,283 @@ pub fn artist_clause(field: Option<Field>, mode: MatchMode, keyword: &str) -> Cl
             compare("ar.bio", mode, keyword),
         ]),
     }
+}
+
+// ------------------------------ fuzzy 加权评分 ------------------------------
+
+/// 分词上限。每个词在多个字段上各生成一条 LIKE，词越多单次查询越慢。
+const MAX_TOKENS: usize = 14;
+
+/// 评分表达式；`params` 按 `?` 出现顺序绑定。
+pub struct ScoreExpr {
+    pub expr: String,
+    pub params: Vec<String>,
+}
+
+struct ScoreBuilder {
+    parts: Vec<String>,
+    params: Vec<String>,
+}
+
+impl ScoreBuilder {
+    fn new() -> Self {
+        Self { parts: Vec::new(), params: Vec::new() }
+    }
+
+    fn contains(&mut self, expr: &str, weight: i64, pattern: &str) {
+        self.parts
+            .push(format!("CASE WHEN {expr} LIKE ? ESCAPE '\\' THEN {weight} ELSE 0 END"));
+        self.params.push(pattern.to_string());
+    }
+
+    fn exists(&mut self, select: &str, column: &str, weight: i64, pattern: &str) {
+        self.parts.push(format!(
+            "CASE WHEN EXISTS ({select} AND {column} LIKE ? ESCAPE '\\') THEN {weight} ELSE 0 END"
+        ));
+        self.params.push(pattern.to_string());
+    }
+
+    fn equals(&mut self, expr: &str, weight: i64, keyword: &str) {
+        self.parts.push(format!(
+            "CASE WHEN {expr} = ? COLLATE NOCASE THEN {weight} ELSE 0 END"
+        ));
+        self.params.push(keyword.to_string());
+    }
+
+    fn exists_equals(&mut self, select: &str, column: &str, weight: i64, keyword: &str) {
+        self.parts.push(format!(
+            "CASE WHEN EXISTS ({select} AND {column} = ? COLLATE NOCASE) THEN {weight} ELSE 0 END"
+        ));
+        self.params.push(keyword.to_string());
+    }
+
+    fn build(self) -> ScoreExpr {
+        if self.parts.is_empty() {
+            return ScoreExpr { expr: "0".to_string(), params: Vec::new() };
+        }
+        ScoreExpr { expr: format!("({})", self.parts.join(" + ")), params: self.params }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharKind {
+    Other,
+    Cjk,
+    Letter,
+    Digit,
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF        // 假名
+            | 0x3400..=0x4DBF  // 扩展 A
+            | 0x4E00..=0x9FFF  // 基本汉字
+            | 0xAC00..=0xD7AF  // 谚文
+            | 0xF900..=0xFAFF  // 兼容汉字
+    )
+}
+
+fn char_kind(ch: char) -> CharKind {
+    if is_cjk(ch) {
+        CharKind::Cjk
+    } else if ch.is_alphabetic() {
+        CharKind::Letter
+    } else if ch.is_numeric() {
+        CharKind::Digit
+    } else {
+        CharKind::Other
+    }
+}
+
+/// 按标点/空格切段，并在汉字与拉丁字母交界处再切一刀（`番剧OP第2季` → 番剧 / OP / 第2季）。
+fn segments(keyword: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut prev = CharKind::Other;
+    for ch in keyword.chars() {
+        let kind = char_kind(ch);
+        if kind == CharKind::Other {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            prev = CharKind::Other;
+            continue;
+        }
+        let boundary = matches!(
+            (prev, kind),
+            (CharKind::Cjk, CharKind::Letter) | (CharKind::Letter, CharKind::Cjk)
+        );
+        if boundary && !current.is_empty() {
+            out.push(std::mem::take(&mut current));
+        }
+        current.push(ch);
+        // 数字不改变前一个字符的类别，`第2季` 不会被数字切断。
+        if kind != CharKind::Digit {
+            prev = kind;
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn push_token(tokens: &mut Vec<String>, raw: &str) {
+    let value = raw.to_lowercase();
+    if value.is_empty() || tokens.iter().any(|item| item == &value) {
+        return;
+    }
+    tokens.push(value);
+}
+
+/// 整段（长度有限）+ 汉字二元组；超限时保留首尾，避免长句尾部的关键词被截掉。
+pub fn tokenize(keyword: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for segment in segments(keyword) {
+        let chars: Vec<char> = segment.chars().collect();
+        if chars.len() <= 24 {
+            push_token(&mut tokens, &segment);
+        }
+        for pair in chars.windows(2) {
+            push_token(&mut tokens, &pair.iter().collect::<String>());
+        }
+    }
+    if tokens.len() > MAX_TOKENS {
+        let head = MAX_TOKENS / 2;
+        let tail = MAX_TOKENS - head;
+        let mut trimmed: Vec<String> = tokens.iter().take(head).cloned().collect();
+        for item in tokens.iter().skip(tokens.len() - tail) {
+            if !trimmed.contains(item) {
+                trimmed.push(item.clone());
+            }
+        }
+        tokens = trimmed;
+    }
+    tokens
+}
+
+/// 歌曲：标题与歌曲标签权重最高，专辑名 / 专辑标签 / 艺人名次之。
+pub fn track_score(track: &str, album: &str, field: Option<Field>, keyword: &str) -> ScoreExpr {
+    let tokens = tokenize(keyword);
+    let mut builder = ScoreBuilder::new();
+    let want_title = matches!(field, None | Some(Field::Title));
+    let want_tag = matches!(field, None | Some(Field::Tag));
+    let broad = field.is_none();
+
+    for token in &tokens {
+        let pattern = like_pattern(token);
+        if want_title {
+            builder.contains(&format!("{track}.title"), 60, &pattern);
+        }
+        if want_tag {
+            builder.exists(
+                &format!("SELECT 1 FROM track_tags st WHERE st.track_id = {track}.id"),
+                "st.name",
+                50,
+                &pattern,
+            );
+        }
+        if broad {
+            builder.contains(&format!("{album}.title"), 30, &pattern);
+            builder.exists(
+                &format!("SELECT 1 FROM album_tags at WHERE at.album_id = {album}.id"),
+                "at.name",
+                45,
+                &pattern,
+            );
+            builder.exists(
+                &format!(
+                    "SELECT 1 FROM track_artists ta JOIN artists aa ON aa.id = ta.artist_id \
+                     WHERE ta.track_id = {track}.id"
+                ),
+                "aa.name",
+                30,
+                &pattern,
+            );
+            builder.exists(
+                &format!("SELECT 1 FROM artists am WHERE am.id = {album}.artist_id"),
+                "am.name",
+                25,
+                &pattern,
+            );
+        }
+    }
+    if want_title {
+        builder.equals(&format!("{track}.title"), 200, keyword);
+    }
+    if want_tag {
+        builder.exists_equals(
+            &format!("SELECT 1 FROM track_tags st WHERE st.track_id = {track}.id"),
+            "st.name",
+            150,
+            keyword,
+        );
+    }
+    builder.build()
+}
+
+/// 专辑：标题与专辑标签权重最高，简介 / 主艺人次之。
+pub fn album_score(album: &str, field: Option<Field>, keyword: &str) -> ScoreExpr {
+    let tokens = tokenize(keyword);
+    let mut builder = ScoreBuilder::new();
+    let want_title = matches!(field, None | Some(Field::Title));
+    let want_tag = matches!(field, None | Some(Field::Tag));
+    let broad = field.is_none();
+
+    for token in &tokens {
+        let pattern = like_pattern(token);
+        if want_title {
+            builder.contains(&format!("{album}.title"), 60, &pattern);
+        }
+        if want_tag {
+            builder.exists(
+                &format!("SELECT 1 FROM album_tags at WHERE at.album_id = {album}.id"),
+                "at.name",
+                50,
+                &pattern,
+            );
+        }
+        if broad {
+            builder.contains(&format!("{album}.description"), 30, &pattern);
+            builder.exists(
+                &format!("SELECT 1 FROM artists am WHERE am.id = {album}.artist_id"),
+                "am.name",
+                25,
+                &pattern,
+            );
+        }
+    }
+    if want_title {
+        builder.equals(&format!("{album}.title"), 200, keyword);
+    }
+    if want_tag {
+        builder.exists_equals(
+            &format!("SELECT 1 FROM album_tags at WHERE at.album_id = {album}.id"),
+            "at.name",
+            150,
+            keyword,
+        );
+    }
+    builder.build()
+}
+
+/// 艺人：名称优先，简介次之。
+pub fn artist_score(artist: &str, field: Option<Field>, keyword: &str) -> ScoreExpr {
+    let tokens = tokenize(keyword);
+    let mut builder = ScoreBuilder::new();
+    let want_name = matches!(field, None | Some(Field::Name));
+
+    for token in &tokens {
+        let pattern = like_pattern(token);
+        if want_name {
+            builder.contains(&format!("{artist}.name"), 60, &pattern);
+        } else {
+            builder.contains(&format!("{artist}.bio"), 25, &pattern);
+        }
+    }
+    if want_name {
+        builder.equals(&format!("{artist}.name"), 200, keyword);
+    }
+    builder.build()
 }

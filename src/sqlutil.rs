@@ -6,6 +6,7 @@ use sqlx::{
     Sqlite,
 };
 
+#[derive(Clone)]
 pub enum Param {
     Text(String),
     Int(i64),

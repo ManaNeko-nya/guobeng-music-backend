@@ -1,6 +1,6 @@
 # Guobeng Music Server API 文档
 
-> 版本：2.4.0 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
+> 版本：2.5.0 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
 >
 > 音乐库层级：**艺人 Artist → 专辑 Album → 歌曲 Track**；歌词以 LRC 文本保存在歌曲上。
 > 前端服务只通过本文档的 JSON API 访问后端；安卓端同样直接调用这些接口。
@@ -162,8 +162,9 @@
 | `/albums/recommendations` | GET | 公开 | `limit` 1–50（默认 12）`seed` `exclude`（逗号分隔 ID） |
 
 `sort`：`created_at`（默认 `updated_at` 请显式传）/ `updated_at` / `views` / `score` / `release` / `title`。
-`q` 默认模糊匹配专辑标题、简介、艺人名、标签；`%`/`_` 会被转义。
-`field` 把 `q` 限定到单个字段，`match` 决定比较方式（见 §6 统一搜索）。
+`q` 默认走分词加权检索，覆盖专辑标题、简介、艺人名、标签，按相关度排序；
+一个词都没命中时退回默认列表（见 §6 统一搜索）。
+`field` 把 `q` 限定到单个字段，`match` 决定比较方式（`exact`/`contains` 仍严格匹配）。
 `artist_id` 过滤同时匹配「主艺人」与「合作艺人」，结果取并集。
 列表/搜索只返回公开专辑；私有专辑通过 `/albums/mine` 或详情（所有者）读取。
 
@@ -275,8 +276,9 @@ JSON 接口直接传数组。歌曲与艺人是独立关联表（`track_artists`
 同时会自动并入专辑艺人（`album_artists`），确保合作艺人主页能看到这张专辑。
 
 **按艺人筛选**：`GET /tracks?artist_id=X` 现在同时命中「专辑属于 X」和「歌曲关联了 X」的曲目，
-两个条件取并集，不会重复返回同一首。`q` 默认模糊搜索覆盖歌曲名、专辑名、专辑主艺人、
-专辑标签、歌曲标签与歌曲关联的艺人名。
+两个条件取并集，不会重复返回同一首。`q` 默认走分词加权检索，覆盖歌曲名、专辑名、
+专辑主艺人、专辑标签、歌曲标签与歌曲关联的艺人名，按相关度排序；
+一个词都没命中时退回默认列表。
 
 **上传限制**：音频 `mp3/flac/wav/m4a/aac/ogg/opus`，单个最大 **1GB**。
 `order_index` 缺省追加到末尾；显式指定时在该位置插入，其余歌曲顺序自动后移/压实。
@@ -323,10 +325,16 @@ JSON 接口直接传数组。歌曲与艺人是独立关联表（`track_artists`
 - `exact`：字段值必须**完全等于**关键字（`COLLATE NOCASE`，不区分大小写）。
 - `contains`：字段值必须**包含**关键字，纯子串比较，不分词、不做同义词扩展；
   `%` 与 `_` 按字面量处理（服务端转义）。
-- `fuzzy`：默认。比较方式与 `contains` 相同（子串），区别只在 `field` 留空时会跨该对象的
-  多个字段取并集；`field` 指定后与 `contains` 等价。
+- `fuzzy`：默认。**分词加权检索**，不是单一子串比较：
+  - 按空格/标点切词，汉字与拉丁字母交界处再切一刀；中文词再拆二元组
+    （`番剧第2季` → 番剧 / 剧第 / 第2 / 2季 + 整串）。
+  - 每个词在标题、标签、艺人等字段上分别计分，标签按「任一命中」处理：一首歌同时有
+    `番剧`、`第2季` 两个标签时，`番剧第2季`、`番剧 OP 第2季` 都能命中。
+  - 任一关键词命中即入选，结果**按相关度从高到低**返回；`sort` 此时不生效。
+  - 一个词都没命中（例如全打错）时忽略 `q`，退回默认列表，**不会返回空页**。
 
 `exact` / `contains` 都不区分大小写（ASCII；中文本身无大小写），与 SQLite `LIKE` 的默认行为一致。
+这两者不受上述宽松逻辑影响，仍然严格匹配、零命中就是零条。
 
 `field` 留空时的默认字段集合：
 
@@ -345,6 +353,8 @@ GET /api/v1/search?q=周杰伦
 GET /api/v1/search?q=潮汐来信&scope=track&field=title&match=exact
 GET /api/v1/search?q=流行&scope=album&field=tag&match=contains
 GET /api/v1/search?q=独立&scope=artist&field=bio
+GET /api/v1/search?q=番剧第2季          # 分词后分别命中「番剧」「第2季」两个标签
+GET /api/v1/search?q=番剧 OP 第2季     # 空格分隔的多词查询
 ```
 
 `/tracks`、`/albums`、`/artists` 也接受同样的 `field` 与 `match`，与 `/search` 共用同一份
@@ -513,7 +523,7 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 
 ```json
 { "code": 0, "message": "ok",
-  "data": { "status": "running", "version": "2.3.0", "debug": false,
+  "data": { "status": "running", "version": "2.5.0", "debug": false,
             "stats": { "artists": 6, "albums": 8, "tracks": 39, "users": 1 } } }
 ```
 

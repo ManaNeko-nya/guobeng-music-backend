@@ -506,21 +506,101 @@ pub(crate) struct TrackListQuery {
     pub sort: Option<String>,
 }
 
+/// fuzzy 宽松检索：分词加权、按分数倒序；零命中返回 `None`，由调用方退回默认列表。
+async fn query_tracks_relaxed(
+    state: &AppState,
+    pagination: Pagination,
+    user: Option<&UserRow>,
+    query: &TrackListQuery,
+    field: Option<crate::search::Field>,
+    keyword: &str,
+) -> ApiResult<Option<Page<TrackWithAlbum>>> {
+    let score = crate::search::track_score("t2", "al2", field, keyword);
+    let visible = visible_album_clause("al2", user);
+    let mut inner = format!(
+        "FROM tracks t2 JOIN albums al2 ON al2.id = t2.album_id WHERE {}",
+        visible.sql
+    );
+    let mut inner_params: Vec<Param> =
+        visible.binds.iter().copied().map(Param::Int).collect();
+
+    if let Some(album_id) = query.album_id {
+        inner.push_str(" AND t2.album_id = ?");
+        inner_params.push(Param::Int(album_id));
+    }
+    if let Some(artist_id) = query.artist_id {
+        inner.push_str(" AND t2.id IN (SELECT track_id FROM track_artists WHERE artist_id = ?)");
+        inner_params.push(Param::Int(artist_id));
+    }
+    let fingerprint = query
+        .md5
+        .as_deref()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !fingerprint.is_empty() {
+        inner.push_str(" AND t2.file_md5 = ?");
+        inner_params.push(Param::Text(fingerprint));
+    }
+
+    let count_sql = format!(
+        "SELECT COUNT(*) FROM (SELECT {} AS score {inner}) WHERE score > 0",
+        score.expr
+    );
+    let mut params: Vec<Param> = score.params.iter().cloned().map(Param::Text).collect();
+    params.extend(inner_params);
+    let total = bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &params)
+        .fetch_one(&state.db)
+        .await?;
+    if total == 0 {
+        return Ok(None);
+    }
+
+    let page_sql = format!(
+        "{TRACK_SELECT} JOIN albums al ON al.id = t.album_id \
+         JOIN (SELECT t2.id AS sid, {} AS score {inner}) s ON s.sid = t.id \
+         WHERE s.score > 0 ORDER BY s.score DESC, t.id DESC LIMIT ? OFFSET ?",
+        score.expr
+    );
+    let mut page_params = params;
+    page_params.push(Param::Int(pagination.page_size));
+    page_params.push(Param::Int(pagination.offset()));
+    let rows = bind_all(sqlx::query_as::<_, TrackRow>(&page_sql), &page_params)
+        .fetch_all(&state.db)
+        .await?;
+
+    let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+    let map = hydrate::tracks_with_album(&state.db, &ids).await?;
+    let items = ids.iter().filter_map(|id| map.get(id).cloned()).collect();
+    Ok(Some(Page::new(items, total, pagination.page, pagination.page_size)))
+}
+
 pub(crate) async fn query_tracks(
     state: &AppState,
     pagination: Pagination,
     user: Option<&UserRow>,
     query: TrackListQuery,
 ) -> ApiResult<Page<TrackWithAlbum>> {
+    let field = crate::search::parse_field(crate::search::Scope::Track, query.field.as_deref())?;
+    let mode = crate::search::parse_match(query.match_mode.as_deref())?;
+    let keyword = query.q.trim().to_string();
+
+    let mut apply_keyword = !keyword.is_empty();
+    if apply_keyword && mode == crate::search::MatchMode::Fuzzy {
+        if let Some(page) =
+            query_tracks_relaxed(state, pagination, user, &query, field, &keyword).await?
+        {
+            return Ok(page);
+        }
+        // 一个词都没命中：忽略关键字，退回默认列表，避免客户端出现空白页。
+        apply_keyword = false;
+    }
+
     let clause = visible_album_clause("al", user);
     let mut sql = format!("WHERE {}", clause.sql);
     let mut params: Vec<Param> = clause.binds.iter().copied().map(Param::Int).collect();
 
-    let field = crate::search::parse_field(crate::search::Scope::Track, query.field.as_deref())?;
-    let mode = crate::search::parse_match(query.match_mode.as_deref())?;
-    let keyword = query.q.trim();
-    if !keyword.is_empty() {
-        let search = crate::search::track_clause(field, mode, keyword);
+    if apply_keyword {
+        let search = crate::search::track_clause(field, mode, &keyword);
         sql.push_str(" AND ");
         sql.push_str(&search.sql);
         params.extend(search.params.into_iter().map(Param::Text));

@@ -16,6 +16,7 @@ use crate::models::ArtistRow;
 use crate::payload::{validate_media_url, ArtistCreate, ArtistUpdate};
 use crate::repo::{ARTIST_SELECT, ALBUM_SELECT, TRACK_SELECT};
 use crate::services::{artist_or_404, require_owner_or_admin, visible_album_clause};
+use crate::sqlutil::{bind_all, Param};
 use crate::state::AppState;
 use crate::timeutil::now_text;
 
@@ -43,6 +44,47 @@ fn briefs(rows: &[ArtistRow]) -> Vec<ArtistBrief> {
     rows.iter().map(ArtistBrief::from).collect()
 }
 
+/// fuzzy 宽松检索：分词加权、按分数倒序；零命中返回 `None`。
+async fn query_artists_relaxed(
+    state: &AppState,
+    pagination: Pagination,
+    field: Option<crate::search::Field>,
+    keyword: &str,
+) -> ApiResult<Option<Page<ArtistBrief>>> {
+    let score = crate::search::artist_score("ar2", field, keyword);
+    let count_sql = format!(
+        "SELECT COUNT(*) FROM (SELECT {} AS score FROM artists ar2) WHERE score > 0",
+        score.expr
+    );
+    let params: Vec<Param> = score.params.iter().cloned().map(Param::Text).collect();
+    let total = bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &params)
+        .fetch_one(&state.db)
+        .await?;
+    if total == 0 {
+        return Ok(None);
+    }
+
+    let sql = format!(
+        "{ARTIST_SELECT} JOIN (SELECT ar2.id AS sid, {} AS score FROM artists ar2) s \
+         ON s.sid = ar.id WHERE s.score > 0 \
+         ORDER BY s.score DESC, ar.id DESC LIMIT ? OFFSET ?",
+        score.expr
+    );
+    let mut page_params = params;
+    page_params.push(Param::Int(pagination.page_size));
+    page_params.push(Param::Int(pagination.offset()));
+    let rows = bind_all(sqlx::query_as::<_, ArtistRow>(&sql), &page_params)
+        .fetch_all(&state.db)
+        .await?;
+
+    Ok(Some(Page::new(
+        briefs(&rows),
+        total,
+        pagination.page,
+        pagination.page_size,
+    )))
+}
+
 pub(crate) async fn query_artists(
     state: &AppState,
     pagination: Pagination,
@@ -50,22 +92,31 @@ pub(crate) async fn query_artists(
 ) -> ApiResult<Page<ArtistBrief>> {
     let field = crate::search::parse_field(crate::search::Scope::Artist, query.field.as_deref())?;
     let mode = crate::search::parse_match(query.match_mode.as_deref())?;
-    let keyword = query.q.trim();
+    let keyword = query.q.trim().to_string();
     let sort = query.sort.as_deref().unwrap_or("name");
 
-    let (filter, params) = if keyword.is_empty() {
-        (String::new(), Vec::new())
+    let mut apply_keyword = !keyword.is_empty();
+    if apply_keyword && mode == crate::search::MatchMode::Fuzzy {
+        if let Some(page) = query_artists_relaxed(state, pagination, field, &keyword).await? {
+            return Ok(page);
+        }
+        apply_keyword = false;
+    }
+
+    let (filter, params) = if apply_keyword {
+        let clause = crate::search::artist_clause(field, mode, &keyword);
+        (
+            format!("WHERE {}", clause.sql),
+            clause.params.into_iter().map(Param::Text).collect(),
+        )
     } else {
-        let clause = crate::search::artist_clause(field, mode, keyword);
-        (format!("WHERE {}", clause.sql), clause.params)
+        (String::new(), Vec::new())
     };
 
     let count_sql = format!("SELECT COUNT(*) FROM artists ar {filter}");
-    let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql);
-    for value in &params {
-        count_query = count_query.bind(value);
-    }
-    let total = count_query.fetch_one(&state.db).await?;
+    let total = bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &params)
+        .fetch_one(&state.db)
+        .await?;
 
     let order = match sort {
         "name" => "ar.name ASC, ar.id DESC",
@@ -74,13 +125,10 @@ pub(crate) async fn query_artists(
         _ => "ar.name ASC, ar.id DESC",
     };
     let sql = format!("{ARTIST_SELECT} {filter} ORDER BY {order} LIMIT ? OFFSET ?");
-    let mut page_query = sqlx::query_as::<_, ArtistRow>(&sql);
-    for value in &params {
-        page_query = page_query.bind(value);
-    }
-    let rows = page_query
-        .bind(pagination.page_size)
-        .bind(pagination.offset())
+    let mut page_params = params;
+    page_params.push(Param::Int(pagination.page_size));
+    page_params.push(Param::Int(pagination.offset()));
+    let rows = bind_all(sqlx::query_as::<_, ArtistRow>(&sql), &page_params)
         .fetch_all(&state.db)
         .await?;
 
