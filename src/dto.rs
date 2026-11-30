@@ -132,6 +132,7 @@ pub struct TrackOut {
     pub duration_sec: Option<f64>,
     pub has_lyrics: bool,
     pub comment_count: i64,
+    pub tags: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
     pub artists: Vec<ArtistBrief>,

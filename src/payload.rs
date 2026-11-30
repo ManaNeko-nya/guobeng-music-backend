@@ -286,6 +286,8 @@ pub struct TrackCreate {
     pub order_index: Option<i64>,
     #[serde(default)]
     pub artist_ids: Vec<i64>,
+    #[serde(default)]
+    pub tags: Option<TagsInput>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -304,6 +306,9 @@ pub struct TrackUpdate {
     /// 歌曲时长（秒）；显式 null 表示清空。
     #[serde(default, deserialize_with = "double_option")]
     pub duration_sec: Option<Option<f64>>,
+    /// 标签；显式 null 或空数组表示清空。
+    #[serde(default, deserialize_with = "double_option")]
+    pub tags: Option<Option<TagsInput>>,
 }
 
 #[derive(Debug, Deserialize, Default)]

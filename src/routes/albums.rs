@@ -19,8 +19,8 @@ use crate::payload::{
 };
 use crate::repo::{list_tracks, ALBUM_SELECT};
 use crate::services::{
-    album_media_urls, dedup_ids, like_pattern, require_album_owner, require_owner_or_admin,
-    set_album_tags, sync_album_artists, visible_album,
+    album_media_urls, dedup_ids, require_album_owner, require_owner_or_admin, set_album_tags,
+    sync_album_artists, visible_album,
 };
 use crate::sqlutil::{bind_all, Param};
 use crate::state::AppState;
@@ -36,19 +36,23 @@ pub fn router() -> Router<AppState> {
 }
 
 #[derive(Debug, Deserialize, Default)]
-struct AlbumQuery {
+pub(crate) struct AlbumQuery {
     #[serde(default)]
-    q: String,
+    pub q: String,
     #[serde(default)]
-    sort: Option<String>,
+    pub field: Option<String>,
+    #[serde(default, rename = "match")]
+    pub match_mode: Option<String>,
     #[serde(default)]
-    artist_id: Option<i64>,
+    pub sort: Option<String>,
     #[serde(default)]
-    tag: Option<String>,
+    pub artist_id: Option<i64>,
     #[serde(default)]
-    year: Option<i64>,
+    pub tag: Option<String>,
     #[serde(default)]
-    album_type: Option<String>,
+    pub year: Option<i64>,
+    #[serde(default)]
+    pub album_type: Option<String>,
 }
 
 struct AlbumFilter {
@@ -56,21 +60,18 @@ struct AlbumFilter {
     params: Vec<Param>,
 }
 
-fn build_filter(query: &AlbumQuery) -> AlbumFilter {
+fn build_filter(query: &AlbumQuery) -> ApiResult<AlbumFilter> {
     let mut sql = String::from("WHERE al.is_public = 1");
     let mut params = Vec::new();
 
+    let field = crate::search::parse_field(crate::search::Scope::Album, query.field.as_deref())?;
+    let mode = crate::search::parse_match(query.match_mode.as_deref())?;
     let keyword = query.q.trim();
     if !keyword.is_empty() {
-        let pattern = like_pattern(keyword);
-        sql.push_str(
-            " AND (al.title LIKE ? ESCAPE '\\' OR al.description LIKE ? ESCAPE '\\' \
-             OR EXISTS (SELECT 1 FROM artists a WHERE a.id = al.artist_id AND a.name LIKE ? ESCAPE '\\') \
-             OR EXISTS (SELECT 1 FROM album_tags t WHERE t.album_id = al.id AND t.name LIKE ? ESCAPE '\\'))",
-        );
-        for _ in 0..4 {
-            params.push(Param::Text(pattern.clone()));
-        }
+        let search = crate::search::album_clause(field, mode, keyword);
+        sql.push_str(" AND ");
+        sql.push_str(&search.sql);
+        params.extend(search.params.into_iter().map(Param::Text));
     }
     if let Some(artist_id) = query.artist_id {
         sql.push_str(" AND al.id IN (SELECT album_id FROM album_artists WHERE artist_id = ?)");
@@ -93,15 +94,15 @@ fn build_filter(query: &AlbumQuery) -> AlbumFilter {
         sql.push_str(" AND al.album_type = ?");
         params.push(Param::Text(album_type.to_string()));
     }
-    AlbumFilter { sql, params }
+    Ok(AlbumFilter { sql, params })
 }
 
-async fn query_albums(
+pub(crate) async fn query_albums(
     state: &AppState,
     pagination: Pagination,
     query: AlbumQuery,
 ) -> ApiResult<Page<AlbumBrief>> {
-    let filter = build_filter(&query);
+    let filter = build_filter(&query)?;
     let count_sql = format!("SELECT COUNT(*) FROM albums al {}", filter.sql);
     let total = bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &filter.params)
         .fetch_one(&state.db)

@@ -19,13 +19,14 @@ use crate::lyrics::normalize_lrc;
 use crate::media::{delete_media_file, register_upload, save_field, SavedUpload};
 use crate::models::{TrackRow, UserRow};
 use crate::payload::{
-    validate_media_url, LyricsUpdate, TrackCreate, TrackReorderRequest, TrackUpdate,
+    normalize_tags, validate_media_url, LyricsUpdate, TagsInput, TrackCreate, TrackReorderRequest,
+    TrackUpdate,
 };
 use crate::repo::{list_tracks, renumber_tracks, TRACK_SELECT};
 use crate::services::{
-    create_track, dedup_ids, like_pattern, reorder_tracks, require_album_owner,
-    require_audio_upload_permission, require_track_manager, sync_track_artists, visible_album,
-    visible_album_clause, visible_track, visible_track_clause, NewTrack,
+    create_track, dedup_ids, reorder_tracks, require_album_owner,
+    require_audio_upload_permission, require_track_manager, set_track_tags, sync_track_artists,
+    visible_album, visible_album_clause, visible_track, visible_track_clause, NewTrack,
 };
 use crate::sqlutil::{bind_all, Param};
 use crate::state::AppState;
@@ -128,6 +129,7 @@ async fn add_track(
             duration_sec: payload.duration_sec,
             order_index: payload.order_index,
             artist_ids: payload.artist_ids.clone(),
+            tags: normalize_tags(payload.tags.as_ref()),
         },
     )
     .await?;
@@ -186,6 +188,7 @@ async fn upload_track(
     let mut duration: Option<f64> = None;
     let mut order_index: Option<i64> = None;
     let mut artist_ids: Vec<i64> = Vec::new();
+    let mut tags: Vec<String> = Vec::new();
 
     while let Some(mut field) = multipart
         .next_field()
@@ -234,6 +237,13 @@ async fn upload_track(
                     .await
                     .map_err(|err| AppError::bad_request(format!("artist_ids 读取失败：{err}")))?;
                 artist_ids.extend(parse_form_artist_ids(&value)?);
+            }
+            "tags" => {
+                let value = field
+                    .text()
+                    .await
+                    .map_err(|err| AppError::bad_request(format!("tags 读取失败：{err}")))?;
+                tags.extend(normalize_tags(Some(&TagsInput::Text(value))));
             }
             _ => {}
         }
@@ -285,6 +295,7 @@ async fn upload_track(
             duration_sec: duration,
             order_index,
             artist_ids,
+            tags,
         },
     )
     .await;
@@ -478,43 +489,43 @@ async fn reorder_album_tracks(
 // ---------------------------- 单首歌曲 ----------------------------
 
 #[derive(Debug, Deserialize, Default)]
-struct TrackListQuery {
+pub(crate) struct TrackListQuery {
     #[serde(default)]
-    q: String,
+    pub q: String,
     #[serde(default)]
-    album_id: Option<i64>,
+    pub field: Option<String>,
+    #[serde(default, rename = "match")]
+    pub match_mode: Option<String>,
     #[serde(default)]
-    artist_id: Option<i64>,
+    pub album_id: Option<i64>,
     #[serde(default)]
-    md5: Option<String>,
+    pub artist_id: Option<i64>,
     #[serde(default)]
-    sort: Option<String>,
+    pub md5: Option<String>,
+    #[serde(default)]
+    pub sort: Option<String>,
 }
 
-async fn list_tracks_all(
-    State(state): State<AppState>,
+pub(crate) async fn query_tracks(
+    state: &AppState,
     pagination: Pagination,
-    OptionalUser(user): OptionalUser,
-    ApiQuery(query): ApiQuery<TrackListQuery>,
-) -> ApiResult<crate::error::ApiOk<Page<TrackWithAlbum>>> {
-    let clause = visible_album_clause("al", user.as_ref());
+    user: Option<&UserRow>,
+    query: TrackListQuery,
+) -> ApiResult<Page<TrackWithAlbum>> {
+    let clause = visible_album_clause("al", user);
     let mut sql = format!("WHERE {}", clause.sql);
     let mut params: Vec<Param> = clause.binds.iter().copied().map(Param::Int).collect();
 
+    let field = crate::search::parse_field(crate::search::Scope::Track, query.field.as_deref())?;
+    let mode = crate::search::parse_match(query.match_mode.as_deref())?;
     let keyword = query.q.trim();
     if !keyword.is_empty() {
-        let pattern = like_pattern(keyword);
-        sql.push_str(
-            " AND (t.title LIKE ? ESCAPE '\\' OR al.title LIKE ? ESCAPE '\\' \
-             OR EXISTS (SELECT 1 FROM artists a WHERE a.id = al.artist_id AND a.name LIKE ? ESCAPE '\\') \
-             OR EXISTS (SELECT 1 FROM album_tags at WHERE at.album_id = al.id AND at.name LIKE ? ESCAPE '\\') \
-             OR EXISTS (SELECT 1 FROM track_artists ta JOIN artists a2 ON a2.id = ta.artist_id \
-                        WHERE ta.track_id = t.id AND a2.name LIKE ? ESCAPE '\\'))",
-        );
-        for _ in 0..5 {
-            params.push(Param::Text(pattern.clone()));
-        }
+        let search = crate::search::track_clause(field, mode, keyword);
+        sql.push_str(" AND ");
+        sql.push_str(&search.sql);
+        params.extend(search.params.into_iter().map(Param::Text));
     }
+
     if let Some(album_id) = query.album_id {
         sql.push_str(" AND t.album_id = ?");
         params.push(Param::Int(album_id));
@@ -556,7 +567,16 @@ async fn list_tracks_all(
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
     let map = hydrate::tracks_with_album(&state.db, &ids).await?;
     let items = ids.iter().filter_map(|id| map.get(id).cloned()).collect();
-    Ok(ok(Page::new(items, total, pagination.page, pagination.page_size)))
+    Ok(Page::new(items, total, pagination.page, pagination.page_size))
+}
+
+async fn list_tracks_all(
+    State(state): State<AppState>,
+    pagination: Pagination,
+    OptionalUser(user): OptionalUser,
+    ApiQuery(query): ApiQuery<TrackListQuery>,
+) -> ApiResult<crate::error::ApiOk<Page<TrackWithAlbum>>> {
+    Ok(ok(query_tracks(&state, pagination, user.as_ref(), query).await?))
 }
 
 async fn get_track(
@@ -651,6 +671,12 @@ async fn update_track(
         }
     };
 
+    // 显式 null 或空数组都会清空标签。
+    let tags = payload
+        .tags
+        .as_ref()
+        .map(|value| normalize_tags(value.as_ref()));
+
     // 换专辑需要同时是目标专辑的所有者，否则拒绝，避免把歌塞进别人的专辑。
     let target_album = match payload.album_id {
         Some(id) if id != album.id => {
@@ -719,6 +745,9 @@ async fn update_track(
     };
     if let Some(list) = sync_ids {
         sync_track_artists(&mut tx, track.id, target_id, main_artist_id, &list).await?;
+    }
+    if let Some(tags) = &tags {
+        set_track_tags(&mut tx, track.id, tags).await?;
     }
     tx.commit().await?;
 

@@ -1,6 +1,6 @@
 # Guobeng Music Server API 文档
 
-> 版本：2.3.0 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
+> 版本：2.4.0 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
 >
 > 音乐库层级：**艺人 Artist → 专辑 Album → 歌曲 Track**；歌词以 LRC 文本保存在歌曲上。
 > 前端服务只通过本文档的 JSON API 访问后端；安卓端同样直接调用这些接口。
@@ -115,7 +115,7 @@
 
 | 接口 | 方法 | 权限 | 说明 |
 |---|---|---|---|
-| `/artists` | GET | 公开 | 参数：`page`、`page_size`、`q`、`sort=name|created_at|albums` |
+| `/artists` | GET | 公开 | 参数：`page`、`page_size`、`q`、`field=name\|bio`、`match=fuzzy\|exact\|contains`、`sort=name\|created_at\|albums` |
 | `/artists/mine` | GET | 登录 | 我创建的艺人 |
 | `/artists/{id}` | GET | 公开 | 详情 + 可见专辑（含合作专辑） |
 | `/artists/{id}/tracks` | GET | 公开 | 该艺人参与的歌曲，分页 `page`/`page_size`，`sort=release|title`；含合作曲 |
@@ -156,13 +156,14 @@
 
 | 接口 | 方法 | 权限 | 参数 |
 |---|---|---|---|
-| `/albums` | GET | 公开 | `page` `page_size` `q` `sort` `artist_id` `tag` `year` `album_type` |
+| `/albums` | GET | 公开 | `page` `page_size` `q` `field=title\|description\|tag` `match=fuzzy\|exact\|contains` `sort` `artist_id` `tag` `year` `album_type` |
 | `/albums/search` | GET | 公开 | 同上（与 `/albums` 等价） |
 | `/albums/mine` | GET | 登录 | `page` `page_size`；返回含私有专辑 |
 | `/albums/recommendations` | GET | 公开 | `limit` 1–50（默认 12）`seed` `exclude`（逗号分隔 ID） |
 
 `sort`：`created_at`（默认 `updated_at` 请显式传）/ `updated_at` / `views` / `score` / `release` / `title`。
-`q` 模糊匹配专辑标题、简介、艺人名、标签；`%`/`_` 会被转义。
+`q` 默认模糊匹配专辑标题、简介、艺人名、标签；`%`/`_` 会被转义。
+`field` 把 `q` 限定到单个字段，`match` 决定比较方式（见 §6 统一搜索）。
 `artist_id` 过滤同时匹配「主艺人」与「合作艺人」，结果取并集。
 列表/搜索只返回公开专辑；私有专辑通过 `/albums/mine` 或详情（所有者）读取。
 
@@ -211,10 +212,13 @@
   "audio_url": "/media/audio/x.wav", "file_size": 264644,
   "file_md5": "d83a7748ec0557d843d1903a36b6cc06",
   "duration_sec": 6.0, "has_lyrics": true, "comment_count": 2,
+  "tags": ["摇滚", "现场"],
   "artists": [{ "id": 3, "name": "周杰伦", "cover_url": null, "album_count": 12 }],
   "created_at": "...", "updated_at": "..."
 }
 ```
+
+`tags` 是歌曲自己的标签（`track_tags`），与专辑标签相互独立，可同时参与搜索。
 
 `artists` 是歌曲的参与艺人（按录入顺序），合作曲会有多项；老数据没有关联时为空数组，
 此时展示层回退到 `album.artist`。写入时用 `artist_ids` 指定，服务端按顺序建立关联。
@@ -230,20 +234,22 @@
 | 接口 | 方法 | 权限 | 说明 |
 |---|---|---|---|
 | `/albums/{album_id}/tracks` | GET | 公开/所有者 | 按 `order_index` 升序返回 `TrackOut[]` |
-| `/albums/{album_id}/tracks` | POST | 专辑所有者 | `{title, audio_url?, duration_sec?, order_index?, artist_ids?}` |
-| `/albums/{album_id}/tracks/upload` | POST | 专辑所有者 + 上传开关 | multipart：`file`、`title?`、`duration_sec?`、`order_index?`、`artist_ids`（可重复） |
+| `/albums/{album_id}/tracks` | POST | 专辑所有者 | `{title, audio_url?, duration_sec?, order_index?, artist_ids?, tags?}` |
+| `/albums/{album_id}/tracks/upload` | POST | 专辑所有者 + 上传开关 | multipart：`file`、`title?`、`duration_sec?`、`order_index?`、`artist_ids`（可重复）、`tags?`（顿号/逗号分隔） |
 | `/albums/{album_id}/tracks/reorder` | POST | 专辑所有者 | `{track_ids: [...]}`，必须包含该专辑全部歌曲 ID |
-| `/tracks` | GET | 公开/登录 | `q` `album_id` `artist_id` `md5` `sort=created_at|title|release`；登录后包含自己可见的私有专辑歌曲 |
+| `/tracks` | GET | 公开/登录 | `q` `field=title\|tag` `match=fuzzy\|exact\|contains` `album_id` `artist_id` `md5` `sort=created_at\|title\|release`；登录后包含自己可见的私有专辑歌曲 |
 | `/tracks/{id}` | GET | 公开/所有者 | 含专辑与艺人 |
-| `/tracks/{id}` | PATCH | 歌曲管理 | `title`、`artist_ids`、`album_id`、`order_index`、`duration_sec`；改歌手/换专辑一次完成，不删歌不重传 |
+| `/tracks/{id}` | PATCH | 歌曲管理 | `title`、`artist_ids`、`album_id`、`order_index`、`duration_sec`、`tags`；改歌手/换专辑一次完成，不删歌不重传 |
 | `/tracks/{id}/audio` | POST | 歌曲管理 + 上传开关 | multipart：`file`、`duration_sec?`；只换音频文件，歌曲 ID 与歌词等不变 |
 | `/tracks/{id}` | DELETE | 歌曲管理 | 级联删除评论/收藏/历史与本地音频文件，并压实顺序 |
 
 **无损修改歌曲**：`PATCH /tracks/{id}` 支持 `title`、`artist_ids`、`album_id`、`order_index`、
-`duration_sec`，全部可选，一次请求完成，**不需要删歌重传音频**，评论、收藏、播放历史、歌词
+`duration_sec`、`tags`，全部可选，一次请求完成，**不需要删歌重传音频**，评论、收藏、播放历史、歌词
 和歌曲 ID 都保持不变。语义如下：
 
 - `artist_ids`：整体替换该曲的参与艺人（至少一位，重复自动去重，任一项不存在返回 `400`）。
+- `tags`：整体替换该曲的标签；显式 `null` 或空数组清空。分隔符规则与专辑标签一致
+  （`,` `，` `、` 空白均可，最多 20 个、每项 64 字符）。
 - `album_id`：换专辑。要求**同时是该曲所在专辑与目标专辑的所有者**（管理员不限），
   否则 `403`；目标专辑不可见返回 `404`。换专辑后原专辑顺序自动压实，空专辑保留不删。
 - `order_index`：在目标专辑内的新位置（0 起）。不传时，换专辑追加到末尾，不换则保持原位。
@@ -269,7 +275,8 @@ JSON 接口直接传数组。歌曲与艺人是独立关联表（`track_artists`
 同时会自动并入专辑艺人（`album_artists`），确保合作艺人主页能看到这张专辑。
 
 **按艺人筛选**：`GET /tracks?artist_id=X` 现在同时命中「专辑属于 X」和「歌曲关联了 X」的曲目，
-两个条件取并集，不会重复返回同一首。`q` 模糊搜索同样覆盖歌曲关联的艺人名。
+两个条件取并集，不会重复返回同一首。`q` 默认模糊搜索覆盖歌曲名、专辑名、专辑主艺人、
+专辑标签、歌曲标签与歌曲关联的艺人名。
 
 **上传限制**：音频 `mp3/flac/wav/m4a/aac/ogg/opus`，单个最大 **1GB**。
 `order_index` 缺省追加到末尾；显式指定时在该位置插入，其余歌曲顺序自动后移/压实。
@@ -286,7 +293,66 @@ JSON 接口直接传数组。歌曲与艺人是独立关联表（`track_artists`
 
 ---
 
-## 6. 歌词 `/tracks/{id}/lyrics`
+## 6. 统一搜索 `/search`
+
+一个入口跨对象搜索，`scope` 决定返回哪种对象；四个参数都可以留空，留空即走对应默认。
+
+| 参数 | 取值 | 留空时 |
+|---|---|---|
+| `q` | 任意关键词 | 不做关键字过滤，按排序返回全部 |
+| `scope` | `track` / `album` / `artist` | `track` |
+| `field` | 见下表 | 该对象的默认字段集合 |
+| `match` | `fuzzy` / `exact` / `contains` | `fuzzy` |
+| `sort` | 与对应列表接口一致 | 各对象的默认排序 |
+| `page` `page_size` | 同通用约定 | `1` / `20` |
+
+`field` 允许值按 `scope` 区分，传错返回 `422`（`query.field`）：
+
+| scope | field | 实际比较的列 |
+|---|---|---|
+| `track` | `title` | `tracks.title` |
+| `track` | `tag` | `track_tags.name` |
+| `album` | `title` | `albums.title` |
+| `album` | `description` | `albums.description` |
+| `album` | `tag` | `album_tags.name` |
+| `artist` | `name` | `artists.name` |
+| `artist` | `bio` | `artists.bio` |
+
+`match` 的三种语义：
+
+- `exact`：字段值必须**完全等于**关键字（`COLLATE NOCASE`，不区分大小写）。
+- `contains`：字段值必须**包含**关键字，纯子串比较，不分词、不做同义词扩展；
+  `%` 与 `_` 按字面量处理（服务端转义）。
+- `fuzzy`：默认。比较方式与 `contains` 相同（子串），区别只在 `field` 留空时会跨该对象的
+  多个字段取并集；`field` 指定后与 `contains` 等价。
+
+`exact` / `contains` 都不区分大小写（ASCII；中文本身无大小写），与 SQLite `LIKE` 的默认行为一致。
+
+`field` 留空时的默认字段集合：
+
+- `track`：歌曲名、专辑名、专辑主艺人、专辑标签、歌曲标签、歌曲艺人；
+- `album`：专辑标题、简介、专辑主艺人、专辑标签；
+- `artist`：艺人名、简介。
+
+返回体与对应列表接口一致，`data` 是分页对象：
+
+- `scope=track` → `{ items: TrackWithAlbum[], total, page, page_size, total_pages }`
+- `scope=album` → 同上，`items` 为专辑对象
+- `scope=artist` → 同上，`items` 为艺人对象
+
+```
+GET /api/v1/search?q=周杰伦
+GET /api/v1/search?q=潮汐来信&scope=track&field=title&match=exact
+GET /api/v1/search?q=流行&scope=album&field=tag&match=contains
+GET /api/v1/search?q=独立&scope=artist&field=bio
+```
+
+`/tracks`、`/albums`、`/artists` 也接受同样的 `field` 与 `match`，与 `/search` 共用同一份
+条件构造，语义完全一致；区别只是对象类型固定，并保留各自的额外过滤参数。
+
+---
+
+## 7. 歌词 `/tracks/{id}/lyrics`
 
 歌词以 **LRC 文本**保存，仅接受带时间戳的格式：
 
@@ -315,7 +381,7 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 
 ---
 
-## 7. 评论 `/tracks/{id}/comments`
+## 8. 评论 `/tracks/{id}/comments`
 
 评论挂在**歌曲**上，`parent_id` 为空是主楼，否则是一层回复；回复不能嵌套到第二层。
 
@@ -339,11 +405,11 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 
 ---
 
-## 8. 收藏 `/favorites` 与列表 `/favorite-lists`
+## 9. 收藏 `/favorites` 与列表 `/favorite-lists`
 
 收藏针对**歌曲**，且必须归属至少一个用户自建列表；同一首歌可属于多个列表。
 
-### 8.1 收藏列表
+### 9.1 收藏列表
 
 | 接口 | 方法 | 说明 |
 |---|---|---|
@@ -354,7 +420,7 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 | `/favorite-lists/{id}` | DELETE | 删除列表；不再属于任何列表的收藏随之删除 |
 | `/favorite-lists/{id}/order` | PUT | `{track_ids:[...]}` 调整列表内歌曲顺序；必须包含该列表当前全部可见歌曲 id |
 
-### 8.2 收藏
+### 9.2 收藏
 
 | 接口 | 方法 | 说明 |
 |---|---|---|
@@ -382,7 +448,7 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 
 ---
 
-## 9. 播放历史 `/history`
+## 10. 播放历史 `/history`
 
 按 `(用户, 歌曲)` 记录进度。
 
@@ -401,9 +467,9 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 
 ---
 
-## 10. 文件 `/files`
+## 11. 文件 `/files`
 
-### 10.1 上传
+### 11.1 上传
 
 `POST /files/upload` · 登录 · `multipart/form-data`
 
@@ -428,9 +494,9 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 
 ---
 
-## 11. 系统
+## 12. 系统
 
-### 11.1 健康检查
+### 12.1 健康检查
 
 `GET /health` · 公开 · **根路径，不在 `/api/v1` 下**
 
@@ -467,7 +533,7 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 - 只证明「进程能响应 + 数据库可读」，不检查磁盘空间、媒体目录与外部依赖；
 - 管理员 / debug 模式每次都实时执行四条 `COUNT(*)`，曲库很大时会有额外开销，探针间隔不要太短。
 
-### 11.2 静态媒体
+### 12.2 静态媒体
 
 `GET /media/{path}` · 公开 · **根路径**
 
@@ -477,17 +543,18 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 
 ---
 
-## 12. 数据模型速查
+## 13. 数据模型速查
 
 | 模型 | 关键字段 |
 |---|---|
 | User | `id`(uuid) `username` `nickname` `avatar_url` `bio` `role`(user/admin/root) `is_active` |
 | Artist | `id` `name`(唯一) `cover_url` `bio` `owner_id` |
 | Album | `id` `artist_id` `title` `cover_url` `description`(简介，酷狗导入默认 `kugouid<ID>`) `album_type` `release_date` `release_year` `score` `owner_id` `view_count` `is_public`；标签在 `album_tags` |
-| Track | `id` `album_id` `title` `order_index` `audio_url` `file_size` `file_md5` `duration_sec` `lyrics`(LRC) |
+| Track | `id` `album_id` `title` `order_index` `audio_url` `file_size` `file_md5` `duration_sec` `lyrics`(LRC)；标签在 `track_tags` |
 | TrackArtist | `id` `track_id` `artist_id` `position`（`track_id + artist_id` 唯一）；歌曲的参与艺人 |
 | AlbumArtist | `id` `album_id` `artist_id` `position`（`album_id + artist_id` 唯一）；专辑的参与艺人 |
 | AlbumTag | `id` `album_id` `name`（`album_id + name` 唯一） |
+| TrackTag | `id` `track_id` `name`（`track_id + name` 唯一） |
 | Comment | `id` `track_id` `user_id` `parent_id` `content` `author_name` `author_avatar` `source` `source_id` |
 | Favorite | `id` `user_id` `track_id`（唯一）`collected_at` |
 | FavoriteList | `id` `user_id` `name`（`user_id + name` 唯一） |
@@ -496,7 +563,7 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 
 ---
 
-## 13. 实现说明（Rust 版）
+## 14. 实现说明（Rust 版）
 
 - 单二进制部署：`guobeng-music-server`（Windows 为 `.exe`）+ `config.json` + `data/` 即可运行，不依赖 Python。
 - 数据库为全新 SQLite（`data/music.db`），不读取旧 Python 库；媒体目录仍为

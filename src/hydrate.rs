@@ -44,6 +44,31 @@ pub async fn artists_brief(
     Ok(map)
 }
 
+/// 标签是 `(owner_id, name)` 同构的关联表，专辑与歌曲共用这一份读取。
+async fn tag_map(
+    db: &SqlitePool,
+    table: &str,
+    owner_column: &str,
+    ids: &[i64],
+) -> ApiResult<HashMap<i64, Vec<String>>> {
+    let mut map = HashMap::new();
+    if ids.is_empty() {
+        return Ok(map);
+    }
+    let sql = format!(
+        "SELECT {owner_column}, name FROM {table} WHERE {owner_column} IN ({}) ORDER BY {owner_column}, id",
+        placeholders(ids.len())
+    );
+    let mut query = sqlx::query_as::<_, (i64, String)>(&sql);
+    for id in ids {
+        query = query.bind(id);
+    }
+    for (owner_id, name) in query.fetch_all(db).await? {
+        map.entry(owner_id).or_default().push(name);
+    }
+    Ok(map)
+}
+
 pub async fn albums_brief(
     db: &SqlitePool,
     ids: &[i64],
@@ -79,18 +104,7 @@ pub async fn albums_brief(
         album_artists.entry(album_id).or_default().push(artist_id);
     }
 
-    let sql = format!(
-        "SELECT album_id, name FROM album_tags WHERE album_id IN ({}) ORDER BY album_id, id",
-        placeholders(unique.len())
-    );
-    let mut query = sqlx::query_as::<_, (i64, String)>(&sql);
-    for id in &unique {
-        query = query.bind(id);
-    }
-    let mut tags: HashMap<i64, Vec<String>> = HashMap::new();
-    for (album_id, name) in query.fetch_all(db).await? {
-        tags.entry(album_id).or_default().push(name);
-    }
+    let tags = tag_map(db, "album_tags", "album_id", &unique).await?;
 
     let mut artist_ids: Vec<i64> = albums.iter().map(|album| album.artist_id).collect();
     for list in album_artists.values() {
@@ -158,6 +172,8 @@ async fn build_tracks(
         track_artists.entry(track_id).or_default().push(artist_id);
     }
 
+    let tags = tag_map(db, "track_tags", "track_id", &ids).await?;
+
     let mut artist_ids: Vec<i64> = track_artists.values().flatten().copied().collect();
     artist_ids.sort_unstable();
     artist_ids.dedup();
@@ -185,6 +201,7 @@ async fn build_tracks(
                     .map(|text| !text.trim().is_empty())
                     .unwrap_or(false),
                 comment_count: row.comment_count,
+                tags: tags.get(&row.id).cloned().unwrap_or_default(),
                 created_at: to_iso(&row.created_at),
                 updated_at: to_iso(&row.updated_at),
                 artists: list,

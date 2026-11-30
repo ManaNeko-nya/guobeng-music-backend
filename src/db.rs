@@ -100,6 +100,14 @@ CREATE TABLE IF NOT EXISTS track_artists (
 );
 CREATE INDEX IF NOT EXISTS ix_track_artists_artist ON track_artists(artist_id);
 
+CREATE TABLE IF NOT EXISTS track_tags (
+    id       INTEGER PRIMARY KEY,
+    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    name     TEXT NOT NULL,
+    UNIQUE (track_id, name)
+);
+CREATE INDEX IF NOT EXISTS ix_track_tags_name ON track_tags(name);
+
 CREATE TABLE IF NOT EXISTS comments (
     id            INTEGER PRIMARY KEY,
     track_id      INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,

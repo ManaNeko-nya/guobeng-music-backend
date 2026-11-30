@@ -15,9 +15,7 @@ use crate::media::delete_media_file;
 use crate::models::ArtistRow;
 use crate::payload::{validate_media_url, ArtistCreate, ArtistUpdate};
 use crate::repo::{ARTIST_SELECT, ALBUM_SELECT, TRACK_SELECT};
-use crate::services::{
-    artist_or_404, like_pattern, require_owner_or_admin, visible_album_clause,
-};
+use crate::services::{artist_or_404, require_owner_or_admin, visible_album_clause};
 use crate::state::AppState;
 use crate::timeutil::now_text;
 
@@ -30,38 +28,42 @@ pub fn router() -> Router<AppState> {
 }
 
 #[derive(Debug, Deserialize, Default)]
-struct ArtistQuery {
+pub(crate) struct ArtistQuery {
     #[serde(default)]
-    q: String,
+    pub q: String,
     #[serde(default)]
-    sort: Option<String>,
+    pub field: Option<String>,
+    #[serde(default, rename = "match")]
+    pub match_mode: Option<String>,
+    #[serde(default)]
+    pub sort: Option<String>,
 }
 
 fn briefs(rows: &[ArtistRow]) -> Vec<ArtistBrief> {
     rows.iter().map(ArtistBrief::from).collect()
 }
 
-async fn list_artists(
-    State(state): State<AppState>,
+pub(crate) async fn query_artists(
+    state: &AppState,
     pagination: Pagination,
-    ApiQuery(query): ApiQuery<ArtistQuery>,
-) -> ApiResult<crate::error::ApiOk<Page<ArtistBrief>>> {
+    query: ArtistQuery,
+) -> ApiResult<Page<ArtistBrief>> {
+    let field = crate::search::parse_field(crate::search::Scope::Artist, query.field.as_deref())?;
+    let mode = crate::search::parse_match(query.match_mode.as_deref())?;
     let keyword = query.q.trim();
     let sort = query.sort.as_deref().unwrap_or("name");
 
-    let (filter, pattern) = if keyword.is_empty() {
-        (String::new(), None)
+    let (filter, params) = if keyword.is_empty() {
+        (String::new(), Vec::new())
     } else {
-        (
-            "WHERE (ar.name LIKE ? ESCAPE '\\' OR ar.bio LIKE ? ESCAPE '\\')".to_string(),
-            Some(like_pattern(keyword)),
-        )
+        let clause = crate::search::artist_clause(field, mode, keyword);
+        (format!("WHERE {}", clause.sql), clause.params)
     };
 
     let count_sql = format!("SELECT COUNT(*) FROM artists ar {filter}");
     let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql);
-    if let Some(pattern) = &pattern {
-        count_query = count_query.bind(pattern).bind(pattern);
+    for value in &params {
+        count_query = count_query.bind(value);
     }
     let total = count_query.fetch_one(&state.db).await?;
 
@@ -73,8 +75,8 @@ async fn list_artists(
     };
     let sql = format!("{ARTIST_SELECT} {filter} ORDER BY {order} LIMIT ? OFFSET ?");
     let mut page_query = sqlx::query_as::<_, ArtistRow>(&sql);
-    if let Some(pattern) = &pattern {
-        page_query = page_query.bind(pattern).bind(pattern);
+    for value in &params {
+        page_query = page_query.bind(value);
     }
     let rows = page_query
         .bind(pagination.page_size)
@@ -82,12 +84,20 @@ async fn list_artists(
         .fetch_all(&state.db)
         .await?;
 
-    Ok(ok(Page::new(
+    Ok(Page::new(
         briefs(&rows),
         total,
         pagination.page,
         pagination.page_size,
-    )))
+    ))
+}
+
+async fn list_artists(
+    State(state): State<AppState>,
+    pagination: Pagination,
+    ApiQuery(query): ApiQuery<ArtistQuery>,
+) -> ApiResult<crate::error::ApiOk<Page<ArtistBrief>>> {
+    Ok(ok(query_artists(&state, pagination, query).await?))
 }
 
 async fn my_artists(

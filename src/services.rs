@@ -273,6 +273,7 @@ pub struct NewTrack {
     pub duration_sec: Option<f64>,
     pub order_index: Option<i64>,
     pub artist_ids: Vec<i64>,
+    pub tags: Vec<String>,
 }
 
 pub async fn create_track(
@@ -328,6 +329,7 @@ pub async fn create_track(
     .await?;
 
     sync_track_artists(&mut *exec, track_id, album.id, album.artist_id, &input.artist_ids).await?;
+    set_track_tags(&mut *exec, track_id, &input.tags).await?;
     repo::renumber_tracks(&mut *exec, album.id).await?;
     Ok(track_id)
 }
@@ -363,23 +365,44 @@ pub async fn reorder_tracks(
 
 // ------------------------------ 标签 ------------------------------
 
+/// 重建某个对象的标签关联。专辑与歌曲的表结构同构，只有表名与归属列不同。
+async fn set_tags(
+    exec: &mut sqlx::SqliteConnection,
+    table: &str,
+    owner_column: &str,
+    owner_id: i64,
+    names: &[String],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(&format!("DELETE FROM {table} WHERE {owner_column} = ?"))
+        .bind(owner_id)
+        .execute(&mut *exec)
+        .await?;
+    for name in names {
+        sqlx::query(&format!(
+            "INSERT OR IGNORE INTO {table} ({owner_column}, name) VALUES (?, ?)"
+        ))
+        .bind(owner_id)
+        .bind(name)
+        .execute(&mut *exec)
+        .await?;
+    }
+    Ok(())
+}
+
 pub async fn set_album_tags(
     exec: &mut sqlx::SqliteConnection,
     album_id: i64,
     names: &[String],
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM album_tags WHERE album_id = ?")
-        .bind(album_id)
-        .execute(&mut *exec)
-        .await?;
-    for name in names {
-        sqlx::query("INSERT OR IGNORE INTO album_tags (album_id, name) VALUES (?, ?)")
-            .bind(album_id)
-            .bind(name)
-            .execute(&mut *exec)
-            .await?;
-    }
-    Ok(())
+    set_tags(exec, "album_tags", "album_id", album_id, names).await
+}
+
+pub async fn set_track_tags(
+    exec: &mut sqlx::SqliteConnection,
+    track_id: i64,
+    names: &[String],
+) -> Result<(), sqlx::Error> {
+    set_tags(exec, "track_tags", "track_id", track_id, names).await
 }
 
 /// 删除专辑时需要清理的本地文件：封面 + 每首歌的音频。

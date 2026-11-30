@@ -9,6 +9,7 @@ pub mod files;
 pub mod health;
 pub mod history;
 pub mod media;
+pub mod search;
 pub mod tracks;
 pub mod users;
 
@@ -24,6 +25,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(albums::router())
         .merge(tracks::album_tracks_router())
         .merge(tracks::tracks_router())
+        .merge(search::router())
         .merge(comments::router())
         .merge(favorites::router())
         .merge(favorites::lists_router())

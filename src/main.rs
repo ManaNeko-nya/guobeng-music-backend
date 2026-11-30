@@ -13,6 +13,7 @@ mod payload;
 mod repo;
 mod routes;
 mod runtime_config;
+mod search;
 mod security;
 mod services;
 mod settings;

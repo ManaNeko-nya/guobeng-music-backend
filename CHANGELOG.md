@@ -3,6 +3,21 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，
 版本号使用 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.4.0] - 2026-11-30
+
+### Added
+
+- 歌曲标签：新增 `track_tags` 表，`TrackOut` 返回 `tags`；
+  `POST /albums/{id}/tracks`、`POST /albums/{id}/tracks/upload`、`PATCH /tracks/{id}`
+  均可写入，分隔符与数量上限同专辑标签。
+- 统一搜索 `GET /search`：`scope=track|album|artist`、`field` 按对象限定、
+  `match=fuzzy|exact|contains`；参数留空时回落到原有默认行为。
+- `/tracks`、`/albums`、`/artists` 同步接受 `field` 与 `match`，与 `/search` 共用同一份条件构造。
+
+### Changed
+
+- 歌曲的默认模糊搜索新增「歌曲标签」字段，原有字段集合不变。
+
 ## [2.3.0] - 2026-11-17
 
 ### Changed
