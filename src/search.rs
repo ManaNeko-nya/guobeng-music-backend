@@ -243,15 +243,21 @@ pub fn effective_chars(keyword: &str) -> Vec<char> {
     chars
 }
 
-/// `text` 覆盖查询字符的比例：命中的不同字符数 / 查询字符数。
-pub fn coverage(chars: &[char], text: &str) -> f64 {
+/// 匹配率：先切词，只有整词出现在 `text` 中才计入该词的字符。
+/// 命中字符数 ÷ 查询有效字符数，长文本不能靠散落的字母凑满。
+pub fn coverage(chars: &[char], tokens: &[String], text: &str) -> f64 {
     if chars.is_empty() {
         return 0.0;
     }
-    let pool: std::collections::HashSet<char> =
-        text.chars().flat_map(char::to_lowercase).collect();
-    let hit = chars.iter().filter(|ch| pool.contains(ch)).count();
-    hit as f64 / chars.len() as f64
+    let lower = text.to_lowercase();
+    let mut hit: std::collections::HashSet<char> = std::collections::HashSet::new();
+    for token in tokens {
+        if lower.contains(token.as_str()) {
+            hit.extend(token.chars());
+        }
+    }
+    let count = chars.iter().filter(|ch| hit.contains(ch)).count();
+    count as f64 / chars.len() as f64
 }
 
 /// 一个候选的梯队与匹配率。
@@ -276,9 +282,15 @@ impl Rank {
 /// 计算匹配率并判定梯队；低于下限返回 `None`。
 ///
 /// `field` 为空时标题与次要字段都参与；指定字段时只看该字段。
-pub fn rank(chars: &[char], field: Option<Field>, title: &str, secondary: &str) -> Option<Rank> {
-    let title_rate = coverage(chars, title);
-    let secondary_rate = coverage(chars, secondary);
+pub fn rank(
+    chars: &[char],
+    tokens: &[String],
+    field: Option<Field>,
+    title: &str,
+    secondary: &str,
+) -> Option<Rank> {
+    let title_rate = coverage(chars, tokens, title);
+    let secondary_rate = coverage(chars, tokens, secondary);
     let (group, rate) = match field {
         Some(Field::Title) | Some(Field::Name) => {
             if title_rate < MIN_RATE {
@@ -445,7 +457,8 @@ fn push_token(tokens: &mut Vec<String>, raw: &str) {
     tokens.push(value);
 }
 
-/// 整段（长度有限）+ 汉字二元组；超限时保留首尾，避免长句尾部的关键词被截掉。
+/// 整段（长度有限）+ 中文二元组；拉丁词只保留整词，不拆字母对。
+/// 超限时保留首尾，避免长句尾部的关键词被截掉。
 pub fn tokenize(keyword: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     for segment in segments(keyword) {
@@ -453,8 +466,10 @@ pub fn tokenize(keyword: &str) -> Vec<String> {
         if chars.len() <= 24 {
             push_token(&mut tokens, &segment);
         }
-        for pair in chars.windows(2) {
-            push_token(&mut tokens, &pair.iter().collect::<String>());
+        if matches!(chars.first(), Some(ch) if is_cjk(*ch)) {
+            for pair in chars.windows(2) {
+                push_token(&mut tokens, &pair.iter().collect::<String>());
+            }
         }
     }
     if tokens.len() > MAX_TOKENS {

@@ -119,6 +119,7 @@ async fn query_albums_relaxed(
     if chars.is_empty() {
         return Ok(Page::new(Vec::new(), 0, pagination.page, pagination.page_size));
     }
+    let tokens = crate::search::tokenize(keyword);
 
     let score = crate::search::album_score("al2", field, keyword);
     let filter = build_filter("al2", query, None);
@@ -147,7 +148,7 @@ async fn query_albums_relaxed(
             Some(crate::search::Field::Tag) => row.album_tags.clone(),
             _ => format!("{} {} {}", row.description, row.album_tags, row.artist_names),
         };
-        if let Some(rank) = crate::search::rank(&chars, field, &row.title, &secondary) {
+        if let Some(rank) = crate::search::rank(&chars, &tokens, field, &row.title, &secondary) {
             ranked.push((rank, row.id));
         }
     }

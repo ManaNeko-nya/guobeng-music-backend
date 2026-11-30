@@ -530,6 +530,7 @@ async fn query_tracks_relaxed(
     if chars.is_empty() {
         return Ok(Page::new(Vec::new(), 0, pagination.page, pagination.page_size));
     }
+    let tokens = crate::search::tokenize(keyword);
 
     let score = crate::search::track_score("t2", "al2", field, keyword);
     let visible = visible_album_clause("al2", user);
@@ -584,7 +585,7 @@ async fn query_tracks_relaxed(
                 row.album_title, row.own_tags, row.inherited_tags, row.artist_names
             ),
         };
-        if let Some(rank) = crate::search::rank(&chars, field, &row.title, &secondary) {
+        if let Some(rank) = crate::search::rank(&chars, &tokens, field, &row.title, &secondary) {
             ranked.push((rank, row.id));
         }
     }

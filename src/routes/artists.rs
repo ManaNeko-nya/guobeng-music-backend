@@ -55,6 +55,7 @@ async fn query_artists_relaxed(
     if chars.is_empty() {
         return Ok(Page::new(Vec::new(), 0, pagination.page, pagination.page_size));
     }
+    let tokens = crate::search::tokenize(keyword);
 
     let score = crate::search::artist_score("ar", field, keyword);
     let sql = format!(
@@ -70,7 +71,7 @@ async fn query_artists_relaxed(
     let mut ranked: Vec<(crate::search::Rank, &ArtistRow)> = Vec::new();
     for row in &rows {
         let secondary = row.bio.clone().unwrap_or_default();
-        if let Some(rank) = crate::search::rank(&chars, field, &row.name, &secondary) {
+        if let Some(rank) = crate::search::rank(&chars, &tokens, field, &row.name, &secondary) {
             ranked.push((rank, row));
         }
     }
