@@ -229,11 +229,12 @@ root 不受登录来源限制；建议另建 admin 账户，不要长期使用 r
 
 两个 Linux 产物是完全静态的：CentOS 7、Ubuntu 18.04、Alpine、Android 的 Termux 都不需要额外装库。
 代价是不走系统的 glibc 安全更新，libc 有漏洞时需要重新编译一次。
-在 Android 上请在 `$HOME` 下运行（`/sdcard` 是 noexec 挂载）。
+在 Android 上把二进制放在 `$HOME` 这类可执行目录下运行（`/sdcard` 是 noexec 挂载）。
 
 ### 配置
 
-`config.json` 在启动目录（可用 `--base-dir` 指定），首次启动自动生成：
+`config.json` 与 `data/` 默认位于**二进制所在目录**，与启动时的工作目录无关
+（可用 `--base-dir` / `--data-dir` 指定），首次启动自动生成：
 
 ```json
 {

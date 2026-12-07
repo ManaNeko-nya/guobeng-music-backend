@@ -57,7 +57,7 @@ struct Cli {
     /// 监听端口，默认取 config.json 的 backend_port（否则 8000）
     #[arg(long)]
     port: Option<u16>,
-    /// 配置文件与 data/ 所在目录，默认当前工作目录
+    /// 配置文件与 data/ 所在目录，默认程序所在目录
     #[arg(long)]
     base_dir: Option<PathBuf>,
     /// 数据目录，默认 <base-dir>/data

@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 pub const APP_NAME: &str = "Guobeng Music Server";
 pub const API_PREFIX: &str = "/api/v1";
-pub const API_VERSION: &str = "2.7.1";
+pub const API_VERSION: &str = "2.8.0";
 
 pub const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 pub const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus"];
@@ -61,7 +61,7 @@ impl Settings {
     pub fn load(overrides: Overrides) -> Result<Self, String> {
         let base_dir = match overrides.base_dir {
             Some(dir) => dir,
-            None => std::env::current_dir().map_err(|err| format!("无法获取当前目录：{err}"))?,
+            None => exe_dir()?,
         };
         let base_dir = absolutize(&base_dir);
 
@@ -132,6 +132,16 @@ impl Settings {
     pub fn config_path(&self) -> PathBuf {
         self.base_dir.join("config.json")
     }
+}
+
+/// 程序自身所在目录：`config.json` 与 `data/` 默认落在这里，
+/// 与启动时的工作目录无关，避免从任意目录启动就多出一份空库。
+fn exe_dir() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|err| format!("无法获取程序路径：{err}"))?;
+    exe.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| format!("无法确定程序所在目录：{}", exe.display()))
 }
 
 fn absolutize(path: &Path) -> PathBuf {

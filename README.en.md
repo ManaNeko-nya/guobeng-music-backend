@@ -236,11 +236,12 @@ so no cross toolchain is needed locally. Trigger it from Actions → build → R
 
 Both Linux artifacts are fully static: CentOS 7, Ubuntu 18.04, Alpine and Android's Termux all run them
 with no extra packages. The trade-off is that you do not get the distro's glibc security updates —
-when libc gets patched, rebuild. On Android, run from `$HOME` (`/sdcard` is mounted noexec).
+when libc gets patched, rebuild. On Android, put the binary under `$HOME` (`/sdcard` is mounted noexec).
 
 ### Configuration
 
-`config.json` lives in the working directory (or wherever `--base-dir` points) and is created on first launch:
+`config.json` and `data/` live next to the **binary** by default, independent of the working
+directory (override with `--base-dir` / `--data-dir`), and are created on first launch:
 
 ```json
 {

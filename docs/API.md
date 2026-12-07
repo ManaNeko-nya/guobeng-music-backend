@@ -1,6 +1,6 @@
 # Guobeng Music Server API 文档
 
-> 版本：2.7.1 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
+> 版本：2.8.0 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
 >
 > 音乐库层级：**艺人 Artist → 专辑 Album → 歌曲 Track**；歌词以 LRC 文本保存在歌曲上。
 > 前端服务只通过本文档的 JSON API 访问后端；安卓端同样直接调用这些接口。
@@ -587,14 +587,15 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 
 ## 14. 实现说明（Rust 版）
 
-- 单二进制部署：`guobeng-music-server`（Windows 为 `.exe`）+ `config.json` + `data/` 即可运行，不依赖 Python。
+- 单二进制部署：`guobeng-music-server`（Windows 为 `.exe`）+ `config.json` + `data/` 即可运行，
+  不依赖 Python；后两者默认位于二进制所在目录，与工作目录无关。
 - 数据库为全新 SQLite（`data/music.db`），不读取旧 Python 库；媒体目录仍为
   `data/media/{covers,avatars,audio}`。
 - 首次启动创建 root 超级管理员，随机密码写入 `data/root_password.txt` 并打印到终端；
   root 不受登录来源限制，建议另建 `admin` 账户日常使用。
 - 多艺人：`track_artists` / `album_artists` 是唯一事实来源；新建专辑会把主艺人写入
   `album_artists`，上传歌曲时合作艺人会自动并入专辑艺人。
-- 配置文件 `config.json`（启动目录，唯一配置文件）：
+- 配置文件 `config.json`（二进制所在目录，可用 `--base-dir` 覆盖）：
   ```json
   {
     "allow_registration": true,

@@ -3,6 +3,14 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，
 版本号使用 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.8.0] - 2026-12-07
+
+### Changed
+
+- `config.json` 与 `data/` 的默认位置从「启动时的工作目录」改为**可执行文件所在目录**。
+  从任意目录启动都读写同一份配置和数据库，不会意外生成第二份空库；
+  `--base-dir` / `--data-dir` 与 `MUSIC_SERVER_DATA_DIR` 仍可覆盖。
+
 ## [2.7.1] - 2026-11-30
 
 ### Fixed
