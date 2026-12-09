@@ -1,6 +1,6 @@
 # Guobeng Music Server API 文档
 
-> 版本：2.9.0 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
+> 版本：2.9.1 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
 >
 > 音乐库层级：**艺人 Artist → 专辑 Album → 歌曲 Track**；歌词以 LRC 文本保存在歌曲上。
 > 前端服务只通过本文档的 JSON API 访问后端；安卓端同样直接调用这些接口。
@@ -441,7 +441,7 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 | `/favorite-lists` | GET | 我的列表，含每个列表可见收藏数 `count`；按 `position` 升序（用户自定义顺序） |
 | `/favorite-lists` | POST | `{name}`，同名 409；新列表排在最后 |
 | `/favorite-lists/order` | PUT | `{list_ids:[...]}` 调整列表顺序；必须包含当前账号全部列表 id，按下标写入 `position` |
-| `/favorite-lists/{id}` | PATCH | `{name}` 重命名 |
+| `/favorite-lists/{id}` | PATCH / POST | `{name}` 重命名；POST 与 PATCH 等价 |
 | `/favorite-lists/{id}` | DELETE | 删除列表；不再属于任何列表的收藏随之删除 |
 | `/favorite-lists/{id}/order` | PUT | `{track_ids:[...]}` 调整列表内歌曲顺序；必须包含该列表当前全部可见歌曲 id |
 
@@ -451,7 +451,7 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 |---|---|---|
 | `/favorites` | GET | `page` `page_size` `list_id?`；不传 `list_id` 时按 `collected_at`（空则创建时间）倒序；传 `list_id` 时按 `favorite_items.position` 升序（新加入的歌曲取 `min-1`，始终排第 1 项） |
 | `/favorites` | POST | `{track_id, list_ids:[...], collected_at?}`；`list_ids` 至少一个；新加入的歌曲排在该列表第 1 项 |
-| `/favorites/{track_id}` | PATCH | `{list_ids?, collected_at?}`；`list_ids` 整体替换；只补列表时不传 `collected_at`，不会改变原列表顺序 |
+| `/favorites/{track_id}` | PATCH / POST | `{list_ids?, collected_at?}`；`list_ids` 整体替换；只补列表时不传 `collected_at`，不会改变原列表顺序。POST 与 PATCH 完全等价（ArkUI-X 的 Android 桥接会把 PATCH 退化成 GET，客户端用 POST） |
 | `/favorites/{track_id}` | DELETE | 取消收藏 |
 | `/favorites/check/{track_id}` | GET | 单曲是否已收藏 |
 | `/favorites/check-batch` | GET | `track_ids=1,2,3`（最多 200 个），返回 `FavoriteCheck[]` |

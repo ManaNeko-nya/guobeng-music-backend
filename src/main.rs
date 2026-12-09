@@ -103,7 +103,7 @@ fn run() -> Result<(), String> {
         admin_only_create: cli.admin_only_create,
         enable_docs: !cli.no_docs,
     })?;
-    init_tracing(settings.debug);
+    init_tracing(settings.debug, &settings.data_dir);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -136,18 +136,40 @@ fn run() -> Result<(), String> {
     })
 }
 
-fn init_tracing(debug: bool) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        if debug {
-            tracing_subscriber::EnvFilter::new("info,music_server=debug")
-        } else {
-            tracing_subscriber::EnvFilter::new("info")
+/// 日志写到 `data/server.log`，不再用 stdout：
+/// 手动启动时 stdout 可能指向已断开的终端/socket，写日志会阻塞请求线程。
+fn init_tracing(debug: bool, data_dir: &std::path::Path) {
+    let filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            if debug {
+                tracing_subscriber::EnvFilter::new("info,guobeng_music_server=debug")
+            } else {
+                tracing_subscriber::EnvFilter::new("info")
+            }
+        })
+    };
+    let log_path = data_dir.join("server.log");
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(file) => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter())
+                .with_target(false)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .try_init();
         }
-    });
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
+        Err(err) => {
+            eprintln!("日志文件打开失败（{err}），改为输出到 stderr：{}", log_path.display());
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter())
+                .with_target(false)
+                .try_init();
+        }
+    }
 }
 
 struct RootAccount {

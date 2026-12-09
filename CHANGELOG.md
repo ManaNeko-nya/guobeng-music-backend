@@ -3,6 +3,21 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，
 版本号使用 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.9.1] - 2026-12-09
+
+### Added
+
+- `POST /favorites/{track_id}` 与 `PATCH` 等价，`POST /favorite-lists/{list_id}` 同理。
+  原因：ArkUI-X 的 Android 桥接会把 `PATCH` 退化成 `GET` 并把 JSON body 拼进 query，
+  请求行里的 `"` 不合法，HTTP 层直接 400，客户端拿不到路由；客户端改用 POST。
+
+### Fixed
+
+- 日志改为写 `data/server.log`，不再依赖 stdout。手动启动时 stdout 可能指向已经断开的
+  终端或 socket，写日志会阻塞请求线程：表现为登录等「会写日志」的接口永久无响应，
+  而不打日志的 `health`、列表接口正常，只有重启才能恢复。
+- `--debug` 的过滤规则里 crate 名从 `music_server` 修正为 `guobeng_music_server`。
+
 ## [2.9.0] - 2026-12-09
 
 ### Fixed
