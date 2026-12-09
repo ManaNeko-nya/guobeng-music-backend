@@ -1,10 +1,31 @@
 //! 动态 SQL 参数：条件数量随查询参数变化时按顺序绑定。
 
+use std::time::Duration;
+
 use sqlx::{
     query::{QueryAs, QueryScalar},
     sqlite::SqliteArguments,
-    Sqlite,
+    Sqlite, SqlitePool, Transaction,
 };
+
+/// 开启写事务：`BEGIN IMMEDIATE` 在事务开始就取写锁，
+/// 避免默认 `BEGIN` 的「先读后写」在并发下升级失败（SQLITE_BUSY 立即返回）。
+/// 拿锁本身遇到 busy 时重试 3 次，每次间隔递增。
+pub async fn begin_write(
+    db: &SqlitePool,
+) -> Result<Transaction<'static, Sqlite>, sqlx::Error> {
+    let mut attempt = 0u32;
+    loop {
+        match db.begin_with("BEGIN IMMEDIATE").await {
+            Ok(tx) => return Ok(tx),
+            Err(err) if crate::error::is_busy(&err) && attempt < 3 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt))).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub enum Param {

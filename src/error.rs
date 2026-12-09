@@ -13,11 +13,18 @@ pub struct AppError {
     pub status: StatusCode,
     pub message: String,
     pub data: Option<Value>,
+    /// 需要客户端等待的秒数，写入 `Retry-After` 响应头。
+    pub retry_after: Option<u64>,
 }
 
 impl AppError {
     pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        Self { status, message: message.into(), data: None }
+        Self { status, message: message.into(), data: None, retry_after: None }
+    }
+
+    pub fn with_retry_after(mut self, seconds: u64) -> Self {
+        self.retry_after = Some(seconds);
+        self
     }
 
     pub fn bad_request(message: impl Into<String>) -> Self {
@@ -44,6 +51,11 @@ impl AppError {
         Self::new(StatusCode::TOO_MANY_REQUESTS, message)
     }
 
+    /// 数据库繁忙 / 连接池耗尽：可重试，不是服务端 bug。
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, message)
+    }
+
     /// 请求结构校验失败（对应 FastAPI 的 422），细节放进 data.errors。
     pub fn validation(field: &str, message: impl Into<String>) -> Self {
         Self {
@@ -52,6 +64,7 @@ impl AppError {
             data: Some(json!({
                 "errors": [{ "field": field, "message": message.into() }]
             })),
+            retry_after: None,
         }
     }
 
@@ -70,19 +83,65 @@ impl std::error::Error for AppError {}
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        let status = self.status;
         let body = json!({
             "code": self.status.as_u16(),
             "message": self.message,
             "data": self.data,
         });
-        (self.status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let Some(seconds) = self.retry_after {
+            if let Ok(value) = axum::http::HeaderValue::from_str(&seconds.to_string()) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, value);
+            }
+        }
+        response
+    }
+}
+
+/// SQLite 的 busy / locked 错误码；并发写时会出现，属于可重试。
+pub fn is_busy(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db) => db
+            .code()
+            .as_deref()
+            .map(|code| code == "5" || code == "6")
+            .unwrap_or(false)
+            || db.message().contains("database is locked"),
+        _ => false,
     }
 }
 
 impl From<sqlx::Error> for AppError {
     fn from(err: sqlx::Error) -> Self {
-        tracing::error!("数据库错误：{err}");
-        Self::internal("服务器内部错误")
+        match &err {
+            sqlx::Error::PoolTimedOut => {
+                tracing::error!("数据库连接池耗尽：{err}");
+                Self::unavailable("数据库繁忙，请稍后重试").with_retry_after(5)
+            }
+            sqlx::Error::Database(db) => {
+                let code = db.code().unwrap_or_default().to_string();
+                if is_busy(&err) {
+                    tracing::warn!("数据库写锁冲突：{err}");
+                    Self::unavailable("数据库繁忙，请稍后重试").with_retry_after(2)
+                } else if code == "2067"
+                    || code == "1555"
+                    || db.message().contains("UNIQUE constraint")
+                {
+                    tracing::warn!("唯一约束冲突：{err}");
+                    Self::conflict("数据已存在或状态冲突")
+                } else {
+                    tracing::error!("数据库错误：{err}");
+                    Self::internal("服务器内部错误")
+                }
+            }
+            _ => {
+                tracing::error!("数据库错误：{err}");
+                Self::internal("服务器内部错误")
+            }
+        }
     }
 }
 

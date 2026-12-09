@@ -117,7 +117,7 @@ async fn add_track(
         None => None,
     };
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     let track_id = create_track(
         &mut tx,
         &album,
@@ -283,7 +283,7 @@ async fn upload_track(
         .to_string();
     let track_title = title.unwrap_or(default_title);
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     let result = create_track(
         &mut tx,
         &album,
@@ -402,7 +402,7 @@ async fn apply_audio_replacement(
     }
 
     let old_url = track.audio_url.clone();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     let write = sqlx::query(
         "UPDATE tracks SET audio_url = ?, file_size = ?, file_md5 = ?, duration_sec = ?, updated_at = ? WHERE id = ?",
     )
@@ -476,7 +476,7 @@ async fn reorder_album_tracks(
     let album = visible_album(&state.db, album_id, Some(&user)).await?;
     require_album_owner(&user, &album)?;
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     reorder_tracks(&mut tx, album.id, &payload.track_ids).await?;
     tx.commit().await?;
 
@@ -570,9 +570,18 @@ async fn query_tracks_relaxed(
         crate::search::MAX_CANDIDATES
     ));
 
-    let rows = bind_all(sqlx::query_as::<_, TrackCandidate>(&sql), &params)
-        .fetch_all(&state.db)
-        .await?;
+    let rows = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        bind_all(sqlx::query_as::<_, TrackCandidate>(&sql), &params).fetch_all(&state.db),
+    )
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) => {
+            tracing::warn!("歌曲搜索超时，已返回空页");
+            return Ok(Page::new(Vec::new(), 0, pagination.page, pagination.page_size));
+        }
+    };
 
     let mut ranked: Vec<(crate::search::Rank, i64)> = Vec::new();
     for row in rows {
@@ -799,7 +808,7 @@ async fn update_track(
         .unwrap_or(album.artist_id);
     let now = now_text();
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     if let Some(value) = &title {
         sqlx::query("UPDATE tracks SET title = ?, updated_at = ? WHERE id = ?")
             .bind(value)
@@ -874,7 +883,7 @@ async fn delete_track(
     require_track_manager(&user, &album)?;
     let audio_url = track.audio_url.clone();
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     sqlx::query("DELETE FROM tracks WHERE id = ?")
         .bind(track.id)
         .execute(&mut *tx)

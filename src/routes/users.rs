@@ -114,7 +114,7 @@ async fn change_password(
         .map_err(|_| AppError::internal("密码处理失败"))?;
     let now = now_text();
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
         .bind(&password_hash)
         .bind(&now)

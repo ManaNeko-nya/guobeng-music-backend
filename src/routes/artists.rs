@@ -64,9 +64,18 @@ async fn query_artists_relaxed(
         crate::search::MAX_CANDIDATES
     );
     let params: Vec<Param> = score.params.iter().cloned().map(Param::Text).collect();
-    let rows = bind_all(sqlx::query_as::<_, ArtistRow>(&sql), &params)
-        .fetch_all(&state.db)
-        .await?;
+    let rows = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        bind_all(sqlx::query_as::<_, ArtistRow>(&sql), &params).fetch_all(&state.db),
+    )
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) => {
+            tracing::warn!("艺人搜索超时，已返回空页");
+            return Ok(Page::new(Vec::new(), 0, pagination.page, pagination.page_size));
+        }
+    };
 
     let mut ranked: Vec<(crate::search::Rank, &ArtistRow)> = Vec::new();
     for row in &rows {

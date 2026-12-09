@@ -205,7 +205,8 @@ pub async fn init(settings: &Settings) -> Result<SqlitePool, String> {
 
     let pool = SqlitePoolOptions::new()
         .max_connections(8)
-        .acquire_timeout(Duration::from_secs(15))
+        // 池满时尽快失败并返回 503，而不是让请求挂 15 秒再超时。
+        .acquire_timeout(Duration::from_secs(5))
         .connect_with(options)
         .await
         .map_err(|err| format!("无法打开数据库 {}：{err}", settings.database_path.display()))?;

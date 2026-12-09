@@ -136,7 +136,7 @@ async fn upsert_history(
         None => duration > 0.0 && progress / duration >= 0.95,
     };
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     let history_id = match &existing {
         Some(row) => {
             sqlx::query(

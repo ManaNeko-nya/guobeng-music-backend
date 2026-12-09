@@ -25,7 +25,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -41,6 +41,7 @@ use rand::Rng;
 use sqlx::sqlite::SqlitePool;
 use tower_http::cors::{Any, CorsLayer};
 
+use crate::error::AppError;
 use crate::runtime_config::RuntimeConfig;
 use crate::security::{hash_password, LoginRateLimiter};
 use crate::settings::{
@@ -277,6 +278,10 @@ fn cors_layer(settings: &Settings) -> CorsLayer {
         .expose_headers(exposed)
 }
 
+/// 请求处理的硬上限：慢查询/卡住的请求不能无限占用连接。
+/// 上传类接口读 body 可能很久，单独豁免。
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 async fn request_context(
     State(state): State<AppState>,
     request: Request<axum::body::Body>,
@@ -292,8 +297,24 @@ async fn request_context(
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let started = Instant::now();
+    let streaming_upload = path.contains("/upload") || path.contains("/audio");
 
-    let mut response = next.run(request).await;
+    let mut response = if streaming_upload {
+        next.run(request).await
+    } else {
+        match tokio::time::timeout(REQUEST_TIMEOUT, next.run(request)).await {
+            Ok(response) => response,
+            Err(_) => {
+                tracing::warn!(
+                    "请求超时 {} {} request_id={}",
+                    method,
+                    path,
+                    request_id
+                );
+                AppError::new(StatusCode::GATEWAY_TIMEOUT, "请求处理超时").into_response()
+            }
+        }
+    };
 
     if let Ok(value) = HeaderValue::from_str(&request_id) {
         response.headers_mut().insert("x-request-id", value);
@@ -369,9 +390,7 @@ async fn serve(pool: SqlitePool, settings: Settings) -> Result<(), String> {
         .with_state(state);
 
     let address = format!("{}:{}", settings.host, settings.port);
-    let listener = tokio::net::TcpListener::bind(&address)
-        .await
-        .map_err(|err| format!("无法监听 {address}：{err}"))?;
+    let listener = bind_listener(&address).await?;
 
     println!(
         "{APP_NAME} {API_VERSION} 已启动：http://{}:{}{}",
@@ -401,6 +420,50 @@ fn display_host(host: &str) -> String {
         "::" => "[::1]".to_string(),
         value => value.to_string(),
     }
+}
+
+/// 绑定监听并开启 TCP keepalive：客户端切网或进程消失后，内核能回收半开连接，
+/// 避免文件描述符随运行时间累积。
+async fn bind_listener(address: &str) -> Result<tokio::net::TcpListener, String> {
+    let addr: SocketAddr = match address.parse() {
+        Ok(addr) => addr,
+        Err(_) => {
+            tracing::warn!("监听地址不是 IP，跳过 keepalive：{address}");
+            return tokio::net::TcpListener::bind(address)
+                .await
+                .map_err(|err| format!("无法监听 {address}：{err}"));
+        }
+    };
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
+        .map_err(|err| format!("无法创建监听套接字：{err}"))?;
+    let _ = socket.set_reuse_address(true);
+    socket
+        .set_nonblocking(true)
+        .map_err(|err| format!("无法设置非阻塞：{err}"))?;
+    socket
+        .bind(&addr.into())
+        .map_err(|err| format!("无法监听 {address}：{err}"))?;
+    socket
+        .listen(1024)
+        .map_err(|err| format!("无法监听 {address}：{err}"))?;
+
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    #[cfg(not(windows))]
+    let keepalive = keepalive.with_retries(4);
+    if let Err(err) = socket.set_tcp_keepalive(&keepalive) {
+        tracing::warn!("设置 TCP keepalive 失败：{err}");
+    }
+
+    let std_listener: std::net::TcpListener = socket.into();
+    tokio::net::TcpListener::from_std(std_listener)
+        .map_err(|err| format!("无法注册监听套接字：{err}"))
 }
 
 async fn shutdown_signal() {

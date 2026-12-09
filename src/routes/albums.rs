@@ -137,9 +137,18 @@ async fn query_albums_relaxed(
     );
     let mut params = filter.params;
     params.extend(score.params.iter().cloned().map(Param::Text));
-    let rows = bind_all(sqlx::query_as::<_, AlbumCandidate>(&sql), &params)
-        .fetch_all(&state.db)
-        .await?;
+    let rows = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        bind_all(sqlx::query_as::<_, AlbumCandidate>(&sql), &params).fetch_all(&state.db),
+    )
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) => {
+            tracing::warn!("专辑搜索超时，已返回空页");
+            return Ok(Page::new(Vec::new(), 0, pagination.page, pagination.page_size));
+        }
+    };
 
     let mut ranked: Vec<(crate::search::Rank, i64)> = Vec::new();
     for row in rows {
@@ -398,7 +407,7 @@ async fn create_album(
     let tags = normalize_tags(payload.tags.as_ref());
     let now = now_text();
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     let album_id: i64 = sqlx::query_scalar(
         "INSERT INTO albums (artist_id, title, cover_url, description, album_type,
                              release_year, release_date, score, owner_id, view_count, is_public,
@@ -535,7 +544,7 @@ async fn update_album(
     }
 
     let now = now_text();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     sqlx::query(
         "UPDATE albums SET title = ?, description = ?, cover_url = ?, album_type = ?,
                            release_year = ?, release_date = ?, score = ?, is_public = ?,

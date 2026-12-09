@@ -203,7 +203,7 @@ async fn reorder_lists(
         return Err(AppError::bad_request("排序必须包含当前账号的全部歌单"));
     }
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     for (index, list_id) in ids.iter().enumerate() {
         sqlx::query("UPDATE favorite_lists SET position = ?, updated_at = ? WHERE id = ?")
             .bind(index as i64)
@@ -274,7 +274,7 @@ async fn delete_favorite_list(
         .fetch_all(&state.db)
         .await?;
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     sqlx::query("DELETE FROM favorite_lists WHERE id = ?")
         .bind(item.id)
         .execute(&mut *tx)
@@ -345,7 +345,7 @@ async fn reorder_list_tracks(
         return Err(AppError::bad_request("排序必须包含该歌单内的全部歌曲"));
     }
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     for (index, track_id) in track_ids.iter().enumerate() {
         if let Some(item_id) = by_track.remove(track_id) {
             sqlx::query("UPDATE favorite_items SET position = ? WHERE id = ?")
@@ -558,7 +558,7 @@ async fn add_favorite(
     };
 
     let now = now_text();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     let favorite_id: i64 = sqlx::query_scalar(
         "INSERT INTO favorites (user_id, track_id, collected_at, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?) RETURNING id",
@@ -610,7 +610,7 @@ async fn update_favorite(
         None => favorite.collected_at.clone(),
     };
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     if let Some(list_ids) = &payload.list_ids {
         if list_ids.is_empty() {
             return Err(AppError::validation("body.list_ids", "至少选择一个列表"));

@@ -136,11 +136,6 @@ async fn login(
     let key = format!("{}|{}", client.ip, account.to_lowercase());
 
     let locked = state.limiter.locked_seconds(&key);
-    if locked > 0 {
-        return Err(AppError::rate_limited(format!(
-            "登录失败次数过多，请 {locked} 秒后重试"
-        )));
-    }
 
     let user = sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE username = ?")
         .bind(&account)
@@ -151,6 +146,12 @@ async fn login(
         let password = payload.password.clone();
         let _ = tokio::task::spawn_blocking(move || verify_password(&password, dummy_password_hash()))
             .await;
+        if locked > 0 {
+            return Err(
+                AppError::rate_limited(format!("登录失败次数过多，请 {locked} 秒后重试"))
+                    .with_retry_after(locked as u64),
+            );
+        }
         state.limiter.register_failure(&key);
         tracing::info!("登录失败 account={} ip={}", account, client.ip);
         return Err(AppError::unauthorized("用户名或密码错误"));
@@ -162,6 +163,12 @@ async fn login(
         .await
         .unwrap_or(false);
     if !matched {
+        if locked > 0 {
+            return Err(
+                AppError::rate_limited(format!("登录失败次数过多，请 {locked} 秒后重试"))
+                    .with_retry_after(locked as u64),
+            );
+        }
         state.limiter.register_failure(&key);
         tracing::info!("登录失败 account={} ip={}", account, client.ip);
         return Err(AppError::unauthorized("用户名或密码错误"));
@@ -170,6 +177,7 @@ async fn login(
         return Err(AppError::unauthorized("账户已被禁用"));
     }
 
+    // 密码正确即放行：锁定期只拦错误密码，避免同账号被其他设备的错误重试连坐。
     state.limiter.register_success(&key);
 
     let mut password_hash = None;
