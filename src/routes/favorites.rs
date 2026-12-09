@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use axum::{
     extract::State,
-    routing::{get, post},
+    routing::{get, patch, put},
     Router,
 };
 use serde::Deserialize;
@@ -27,24 +27,18 @@ pub fn router() -> Router<AppState> {
         .route("/favorites", get(list_favorites).post(add_favorite))
         .route("/favorites/check-batch", get(check_batch))
         .route("/favorites/check/{track_id}", get(check_favorite))
-        // POST 与 PATCH 等价：ArkUI-X 的 Android 桥接会把 PATCH 退化成 GET，客户端改用 POST。
-        .route(
-            "/favorites/{track_id}",
-            post(update_favorite).patch(update_favorite).delete(remove_favorite),
-        )
+        .route("/favorites/{track_id}", patch(update_favorite).delete(remove_favorite))
 }
 
 pub fn lists_router() -> Router<AppState> {
     Router::new()
         .route("/favorite-lists", get(list_favorite_lists).post(create_favorite_list))
-        .route("/favorite-lists/order", post(reorder_lists).put(reorder_lists))
+        .route("/favorite-lists/order", put(reorder_lists))
         .route(
             "/favorite-lists/{list_id}",
-            post(rename_favorite_list)
-                .patch(rename_favorite_list)
-                .delete(delete_favorite_list),
+            patch(rename_favorite_list).delete(delete_favorite_list),
         )
-        .route("/favorite-lists/{list_id}/order", post(reorder_list_tracks).put(reorder_list_tracks))
+        .route("/favorite-lists/{list_id}/order", put(reorder_list_tracks))
 }
 
 fn visible_favorite_sql() -> String {

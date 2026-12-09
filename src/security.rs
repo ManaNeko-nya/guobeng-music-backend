@@ -214,24 +214,32 @@ impl LoginRateLimiter {
     }
 
     pub fn register_failure(&self, key: &str) {
-        let Ok(mut inner) = self.inner.lock() else { return };
-        if inner.failures.len() >= MAX_KEYS {
+        let locked_hit = {
+            let Ok(mut inner) = self.inner.lock() else { return };
+            if inner.failures.len() >= MAX_KEYS {
+                let now = Instant::now();
+                let window = self.window;
+                inner.failures.retain(|_, times| {
+                    times.retain(|time| now.duration_since(*time) < window);
+                    !times.is_empty()
+                });
+                inner.locked.retain(|_, until| *until > now);
+            }
             let now = Instant::now();
+            let times = inner.failures.entry(key.to_string()).or_default();
+            times.push(now);
             let window = self.window;
-            inner.failures.retain(|_, times| {
-                times.retain(|time| now.duration_since(*time) < window);
-                !times.is_empty()
-            });
-            inner.locked.retain(|_, until| *until > now);
-        }
-        let now = Instant::now();
-        let times = inner.failures.entry(key.to_string()).or_default();
-        times.push(now);
-        let window = self.window;
-        times.retain(|time| now.duration_since(*time) < window);
-        if times.len() >= self.max_attempts {
-            inner.locked.insert(key.to_string(), now + self.lock_for);
-            inner.failures.remove(key);
+            times.retain(|time| now.duration_since(*time) < window);
+            if times.len() >= self.max_attempts {
+                inner.locked.insert(key.to_string(), now + self.lock_for);
+                inner.failures.remove(key);
+                true
+            } else {
+                false
+            }
+        };
+        // 日志放在锁外：写日志再快也不应该占着限流器的锁。
+        if locked_hit {
             tracing::warn!("登录失败次数过多，已临时锁定 key={key}");
         }
     }

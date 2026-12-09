@@ -5,17 +5,12 @@
 
 ## [2.9.1] - 2026-12-09
 
-### Added
-
-- `POST /favorites/{track_id}` 与 `PATCH` 等价，`POST /favorite-lists/{list_id}` 同理。
-  原因：ArkUI-X 的 Android 桥接会把 `PATCH` 退化成 `GET` 并把 JSON body 拼进 query，
-  请求行里的 `"` 不合法，HTTP 层直接 400，客户端拿不到路由；客户端改用 POST。
-
 ### Fixed
 
-- 日志改为写 `data/server.log`，不再依赖 stdout。手动启动时 stdout 可能指向已经断开的
-  终端或 socket，写日志会阻塞请求线程：表现为登录等「会写日志」的接口永久无响应，
-  而不打日志的 `health`、列表接口正常，只有重启才能恢复。
+- 日志改为**非阻塞**写入 `data/server.log`：请求线程只把日志事件投递到有界队列，队列满直接丢弃，
+  不会因为 stdout 或磁盘被阻塞而卡住业务。此前手动启动时 stdout 可能指向已经断开的终端或 socket，
+  写日志一阻塞就把请求线程卡死（登录永远无响应、`health` 和列表正常、只有重启能恢复）。
+- `security.rs` 的限流日志移到锁外，不再持有锁写日志。
 - `--debug` 的过滤规则里 crate 名从 `music_server` 修正为 `guobeng_music_server`。
 
 ## [2.9.0] - 2026-12-09

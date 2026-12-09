@@ -41,6 +41,8 @@ use rand::Rng;
 use sqlx::sqlite::SqlitePool;
 use tower_http::cors::{Any, CorsLayer};
 
+use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
+
 use crate::error::AppError;
 use crate::runtime_config::RuntimeConfig;
 use crate::security::{hash_password, LoginRateLimiter};
@@ -103,7 +105,7 @@ fn run() -> Result<(), String> {
         admin_only_create: cli.admin_only_create,
         enable_docs: !cli.no_docs,
     })?;
-    init_tracing(settings.debug, &settings.data_dir);
+    let _log_guard = init_tracing(settings.debug, &settings.data_dir);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -136,9 +138,10 @@ fn run() -> Result<(), String> {
     })
 }
 
-/// 日志写到 `data/server.log`，不再用 stdout：
-/// 手动启动时 stdout 可能指向已断开的终端/socket，写日志会阻塞请求线程。
-fn init_tracing(debug: bool, data_dir: &std::path::Path) {
+/// 日志非阻塞写入 `data/server.log`：
+/// 请求线程只把日志事件丢进有界队列，队列满就丢弃，绝不等待磁盘或终端。
+/// 这样即使 stdout/文件系统卡住，业务请求也不会被日志拖死。
+fn init_tracing(debug: bool, data_dir: &std::path::Path) -> Option<WorkerGuard> {
     let filter = || {
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             if debug {
@@ -149,25 +152,40 @@ fn init_tracing(debug: bool, data_dir: &std::path::Path) {
         })
     };
     let log_path = data_dir.join("server.log");
-    match std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&log_path)
-    {
+        .open(&log_path);
+    match file {
         Ok(file) => {
+            let (writer, guard) = NonBlockingBuilder::default()
+                .lossy(true)
+                .buffered_lines_limit(16 * 1024)
+                .finish(file);
             let _ = tracing_subscriber::fmt()
                 .with_env_filter(filter())
                 .with_target(false)
                 .with_ansi(false)
-                .with_writer(std::sync::Mutex::new(file))
+                .with_writer(writer)
                 .try_init();
+            Some(guard)
         }
         Err(err) => {
-            eprintln!("日志文件打开失败（{err}），改为输出到 stderr：{}", log_path.display());
+            eprintln!(
+                "日志文件打开失败（{err}），本次运行丢弃日志：{}",
+                log_path.display()
+            );
+            // 兜底也不写 stderr：stderr 可能同样是被阻塞的 socket。
+            let (writer, guard) = NonBlockingBuilder::default()
+                .lossy(true)
+                .buffered_lines_limit(1024)
+                .finish(std::io::sink());
             let _ = tracing_subscriber::fmt()
                 .with_env_filter(filter())
                 .with_target(false)
+                .with_writer(writer)
                 .try_init();
+            Some(guard)
         }
     }
 }
