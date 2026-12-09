@@ -455,8 +455,6 @@ async fn bind_listener(address: &str) -> Result<tokio::net::TcpListener, String>
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(60))
         .with_interval(Duration::from_secs(15));
-    #[cfg(not(windows))]
-    let keepalive = keepalive.with_retries(4);
     if let Err(err) = socket.set_tcp_keepalive(&keepalive) {
         tracing::warn!("设置 TCP keepalive 失败：{err}");
     }
