@@ -238,6 +238,20 @@ Both Linux artifacts are fully static: CentOS 7, Ubuntu 18.04, Alpine and Androi
 with no extra packages. The trade-off is that you do not get the distro's glibc security updates —
 when libc gets patched, rebuild. On Android, put the binary under `$HOME` (`/sdcard` is mounted noexec).
 
+**Docker**: every build also produces a `linux/amd64` image and pushes it to
+`ghcr.io/mananeko-nya/guobeng-music-backend`; the Release includes an offline `docker save` archive.
+
+```bash
+docker run -d --name guobeng-music \
+  -p 8000:8000 \
+  -v guobeng-music-data:/app/data \
+  -v /path/to/config.json:/app/config.json:ro \
+  ghcr.io/mananeko-nya/guobeng-music-backend:latest
+```
+
+The image listens on `0.0.0.0:8000` and keeps configuration and data under `/app`;
+without a mounted `config.json`, one is generated on first launch.
+
 ### Configuration
 
 `config.json` and `data/` live next to the **binary** by default, independent of the working

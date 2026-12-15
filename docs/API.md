@@ -1,6 +1,6 @@
 # Guobeng Music Server API 文档
 
-> 版本：2.9.1 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
+> 版本：2.10.0 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
 >
 > 音乐库层级：**艺人 Artist → 专辑 Album → 歌曲 Track**；歌词以 LRC 文本保存在歌曲上。
 > 前端服务只通过本文档的 JSON API 访问后端；安卓端同样直接调用这些接口。

@@ -231,6 +231,19 @@ root 不受登录来源限制；建议另建 admin 账户，不要长期使用 r
 代价是不走系统的 glibc 安全更新，libc 有漏洞时需要重新编译一次。
 在 Android 上把二进制放在 `$HOME` 这类可执行目录下运行（`/sdcard` 是 noexec 挂载）。
 
+**Docker**：每次构建都会产出 `linux/amd64` 镜像，推送到
+`ghcr.io/mananeko-nya/guobeng-music-backend`，Release 同时提供可离线导入的 `docker save` 归档。
+
+```bash
+docker run -d --name guobeng-music \
+  -p 8000:8000 \
+  -v guobeng-music-data:/app/data \
+  -v /path/to/config.json:/app/config.json:ro \
+  ghcr.io/mananeko-nya/guobeng-music-backend:latest
+```
+
+镜像默认监听 `0.0.0.0:8000`，配置和数据都在 `/app` 下；不挂载 `config.json` 时首次启动会自动生成。
+
 ### 配置
 
 `config.json` 与 `data/` 默认位于**二进制所在目录**，与启动时的工作目录无关

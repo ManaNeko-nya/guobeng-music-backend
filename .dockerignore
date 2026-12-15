@@ -1,0 +1,8 @@
+.git
+.github
+.workbuddy
+target
+dist/*.tar.gz
+dist/*.zip
+dist/*.exe
+dist/guobeng-music-server-linux-arm64

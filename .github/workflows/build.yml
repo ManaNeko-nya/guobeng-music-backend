@@ -1,20 +1,51 @@
 name: build
 
 # 触发方式：
-#   1) 网页手动跑：仓库页 -> Actions -> 左侧 build -> Run workflow
-#   2) 推 tag 自动跑：git tag v1.0 && git push origin v1.0
+#   1) 网页手动跑：仓库页 -> Actions -> 左侧 build -> Run workflow（只构建，不发 Release）
+#   2) 推 tag 自动跑：git tag v2.10.0 && git push origin v2.10.0
+#      同时发布 Release、三平台产物与 linux/amd64 Docker 镜像。
 on:
   workflow_dispatch:
   push:
     tags:
       - "v*"
 
+permissions:
+  contents: write
+  packages: write
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: prepare-version
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 解析版本与镜像名
+        id: meta
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test -n "$version"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF#refs/tags/v}"
+            if [ "$tag" != "$version" ]; then
+              echo "::error::标签版本 v$tag 与 Cargo.toml 的 $version 不一致"
+              exit 1
+            fi
+          fi
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
   linux:
     name: linux-${{ matrix.arch }}
+    needs: prepare
     # 私有仓库拿不到免费的 arm64 机器，两个架构都在 x86_64 上交叉编译。
     # 目标选 musl 而非 gnu：完全静态链接，产物不依赖目标机的 glibc 版本，
     # 从 CentOS 7 到最新发行版、以及 Termux 都能直接跑。
@@ -63,10 +94,68 @@ jobs:
           mkdir -p dist
           mv "$BIN" "dist/guobeng-music-server-linux-${{ matrix.arch }}"
 
+      - name: 准备 Docker Buildx
+        if: matrix.arch == 'x86_64'
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GHCR
+        if: matrix.arch == 'x86_64'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 构建并推送镜像（linux/amd64）
+        if: matrix.arch == 'x86_64'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ needs.prepare.outputs.image }}:${{ needs.prepare.outputs.version }}
+            ${{ needs.prepare.outputs.image }}:latest
+          labels: |
+            org.opencontainers.image.title=guobeng-music-server
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+      - name: 设置 GHCR 镜像为公开
+        if: matrix.arch == 'x86_64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pkg=$(printf '%s' "${GITHUB_REPOSITORY##*/}" | tr '[:upper:]' '[:lower:]')
+          gh api --method PATCH "/user/packages/container/$pkg/visibility" -f visibility=public
+
+      - name: 导出镜像归档
+        if: matrix.arch == 'x86_64'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+        run: |
+          REF="$IMAGE:$VERSION"
+          docker pull "$REF"
+          docker save "$REF" | gzip -9 > "dist/guobeng-music-server-docker-linux-amd64-v${VERSION}.tar.gz"
+          docker image inspect --format='{{index .RepoDigests 0}}' "$REF" \
+            > dist/guobeng-music-server-docker-linux-amd64-digest.txt
+          ls -lh dist/*docker*
+
       - uses: actions/upload-artifact@v7
         with:
           name: guobeng-music-server-linux-${{ matrix.arch }}
           path: dist/guobeng-music-server-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.arch == 'x86_64'
+        with:
+          name: guobeng-music-server-docker-linux-amd64
+          path: |
+            dist/guobeng-music-server-docker-linux-amd64-*.tar.gz
+            dist/guobeng-music-server-docker-linux-amd64-digest.txt
           if-no-files-found: error
 
   windows:
@@ -102,3 +191,43 @@ jobs:
           name: guobeng-music-server-windows-x86_64
           path: dist/guobeng-music-server-windows-x86_64.exe
           if-no-files-found: error
+
+  release:
+    name: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, linux, windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 下载全部构建产物
+        uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 校验产物
+        run: |
+          ls -lh dist
+          test -f dist/guobeng-music-server-linux-x86_64
+          test -f dist/guobeng-music-server-linux-arm64
+          test -f dist/guobeng-music-server-windows-x86_64.exe
+          test -n "$(find dist -name 'guobeng-music-server-docker-linux-amd64-*.tar.gz' -print -quit)"
+
+      - name: 创建 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: v${{ needs.prepare.outputs.version }}
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: dist/*
+          body: |
+            ## Docker 镜像（linux/amd64）
+
+            ```bash
+            docker pull ${{ needs.prepare.outputs.image }}:${{ needs.prepare.outputs.version }}
+            ```
+
+            镜像可直接填入只支持 Docker 镜像的部署平台。Release 附件中的
+            `guobeng-music-server-docker-linux-amd64-v${{ needs.prepare.outputs.version }}.tar.gz`
+            是 `docker save` 归档，可用 `docker load -i` 导入；摘要见同名 `-digest.txt`。
+
+            附件同时包含 Windows x64、Linux x64、Linux arm64 三个可执行文件。

@@ -3,6 +3,15 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，
 版本号使用 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.10.0] - 2026-12-15
+
+### Added
+
+- CI 在每次构建时额外产出 `linux/amd64` Docker 镜像，推送到 GHCR，并导出 `docker save` 归档。
+- 推送 `v*` 标签时创建 GitHub Release，附件包含三平台可执行文件、镜像归档与摘要文件。
+- 新增 `Dockerfile` 与 `.dockerignore`；镜像只含静态二进制和最小 Alpine 运行环境，
+  不携带配置、数据库或密钥。
+
 ## [2.9.1] - 2026-12-09
 
 ### Fixed
