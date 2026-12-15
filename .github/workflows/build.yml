@@ -122,14 +122,6 @@ jobs:
             org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
 
-      - name: 设置 GHCR 镜像为公开
-        if: matrix.arch == 'x86_64'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          pkg=$(printf '%s' "${GITHUB_REPOSITORY##*/}" | tr '[:upper:]' '[:lower:]')
-          gh api --method PATCH "/user/packages/container/$pkg/visibility" -f visibility=public
-
       - name: 导出镜像归档
         if: matrix.arch == 'x86_64'
         env:
