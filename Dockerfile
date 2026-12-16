@@ -11,6 +11,7 @@ COPY dist/guobeng-music-server-linux-x86_64 /app/guobeng-music-server
 RUN chmod 755 /app/guobeng-music-server
 
 ENV MUSIC_SERVER_HOST=0.0.0.0 \
+    MUSIC_SERVER_HOST_IPV6=:: \
     MUSIC_SERVER_PORT=8000
 
 EXPOSE 8000

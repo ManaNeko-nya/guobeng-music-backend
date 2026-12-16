@@ -205,8 +205,9 @@ guobeng-music-server/
 ```bash
 cargo build --release
 
-./target/release/guobeng-music-server                    # 默认 127.0.0.1:8000，数据存 ./data
-./target/release/guobeng-music-server --host 0.0.0.0     # 对外监听
+./target/release/guobeng-music-server                    # 默认 127.0.0.1 + [::1]:8000，数据存 ./data
+./target/release/guobeng-music-server --host 0.0.0.0 --host-ipv6 ::  # 对外监听双栈
+./target/release/guobeng-music-server --host-ipv6 ""     # 只监听 IPv4
 ./target/release/guobeng-music-server --port 9000
 ./target/release/guobeng-music-server --base-dir D:/music --data-dir D:/music/data
 ./target/release/guobeng-music-server --init-only        # 只建库、创建 root 后退出
@@ -242,7 +243,8 @@ docker run -d --name guobeng-music \
   ghcr.io/mananeko-nya/guobeng-music-backend:latest
 ```
 
-镜像默认监听 `0.0.0.0:8000`，配置和数据都在 `/app` 下；不挂载 `config.json` 时首次启动会自动生成。
+镜像默认监听 `0.0.0.0:8000` 与 `[::]:8000`，配置和数据都在 `/app` 下；
+不挂载 `config.json` 时首次启动会自动生成。
 
 ### 配置
 
@@ -254,20 +256,24 @@ docker run -d --name guobeng-music \
   "allow_registration": true,
   "allow_user_audio_upload": true,
   "backend_port": 8000,
-  "host": "127.0.0.1"
+  "host": "127.0.0.1",
+  "host_ipv6": "::1"
 }
 ```
 
 - 两个 `allow_*` 开关**立即生效**，无需重启；root / admin 不受上传开关限制
-- `backend_port` 与 `host` 只在启动时读取，改完必须重启
-- `host` 填 `0.0.0.0` 才对外监听，默认只接受本机访问
+- `backend_port`、`host`、`host_ipv6` 只在启动时读取，改完必须重启
+- `host` 负责 IPv4，`host_ipv6` 负责 IPv6；两者同时监听，默认都是本机回环
+- 对外监听双栈：`host` 填 `0.0.0.0`，`host_ipv6` 填 `::`
+- 任一地址填空字符串可关闭对应地址族，但不能两个都空
 - 端口优先级：`--port` > `MUSIC_SERVER_PORT` > `config.json` > 8000
-- 地址优先级：`--host` > `MUSIC_SERVER_HOST` > `config.json` > `127.0.0.1`
+- IPv4 地址优先级：`--host` > `MUSIC_SERVER_HOST` > `config.json` > `127.0.0.1`
+- IPv6 地址优先级：`--host-ipv6` > `MUSIC_SERVER_HOST_IPV6` > `config.json` > `::1`
 - 缺键时按默认值补写回文件；已有值不会被覆盖，`--port 9000` 跑一次不会把默认端口固化
 
 其他环境变量：`MUSIC_SERVER_SECRET_KEY`、`MUSIC_SERVER_ADMIN_ONLY_CREATE`、
 `MUSIC_SERVER_CORS_ORIGINS`、`MUSIC_SERVER_DEBUG`、`MUSIC_SERVER_DATA_DIR`、
-`MUSIC_SERVER_ENABLE_DOCS`。
+`MUSIC_SERVER_ENABLE_DOCS`、`MUSIC_SERVER_HOST_IPV6`。
 
 ## 前端对接
 

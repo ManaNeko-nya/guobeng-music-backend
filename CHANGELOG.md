@@ -3,6 +3,19 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，
 版本号使用 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.11.0] - 2026-12-16
+
+### Added
+
+- 新增 `host_ipv6` 监听地址，配合原有 `host` 同时监听 IPv4 与 IPv6，默认分别为
+  `127.0.0.1` 与 `::1`。支持 `--host-ipv6`、`MUSIC_SERVER_HOST_IPV6` 和 `config.json` 三种配置方式。
+- 两个地址分别绑定独立 socket，IPv6 socket 强制 `IPV6_V6ONLY`，不再依赖系统双栈默认策略。
+
+### Changed
+
+- 对外双栈需设置 `host=0.0.0.0`、`host_ipv6=::`；任一地址为空字符串可关闭对应地址族，
+  但不能两个都空。Docker 镜像默认按对外双栈配置。
+
 ## [2.10.0] - 2026-12-15
 
 ### Added

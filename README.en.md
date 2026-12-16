@@ -210,8 +210,9 @@ Requires a Rust toolchain (1.80+).
 ```bash
 cargo build --release
 
-./target/release/guobeng-music-server                    # 127.0.0.1:8000, data in ./data
-./target/release/guobeng-music-server --host 0.0.0.0     # listen externally
+./target/release/guobeng-music-server                    # 127.0.0.1 + [::1]:8000, data in ./data
+./target/release/guobeng-music-server --host 0.0.0.0 --host-ipv6 ::  # listen externally on both stacks
+./target/release/guobeng-music-server --host-ipv6 ""     # IPv4 only
 ./target/release/guobeng-music-server --port 9000
 ./target/release/guobeng-music-server --base-dir /music --data-dir /music/data
 ./target/release/guobeng-music-server --init-only        # create the DB and root user, then exit
@@ -249,7 +250,7 @@ docker run -d --name guobeng-music \
   ghcr.io/mananeko-nya/guobeng-music-backend:latest
 ```
 
-The image listens on `0.0.0.0:8000` and keeps configuration and data under `/app`;
+The image listens on `0.0.0.0:8000` and `[::]:8000` and keeps configuration and data under `/app`;
 without a mounted `config.json`, one is generated on first launch.
 
 ### Configuration
@@ -262,21 +263,25 @@ directory (override with `--base-dir` / `--data-dir`), and are created on first 
   "allow_registration": true,
   "allow_user_audio_upload": true,
   "backend_port": 8000,
-  "host": "127.0.0.1"
+  "host": "127.0.0.1",
+  "host_ipv6": "::1"
 }
 ```
 
 - Both `allow_*` flags take effect **immediately**, no restart. root / admin bypass the upload flag
-- `backend_port` and `host` are read at startup only; restart after changing them
-- `host` must be `0.0.0.0` to accept external connections; the default only serves localhost
+- `backend_port`, `host`, and `host_ipv6` are read at startup only; restart after changing them
+- `host` handles IPv4 and `host_ipv6` handles IPv6; both are listened on together, defaulting to loopback
+- For external dual-stack access, set `host` to `0.0.0.0` and `host_ipv6` to `::`
+- Set either address to an empty string to disable that family, but not both
 - Port precedence: `--port` > `MUSIC_SERVER_PORT` > `config.json` > 8000
-- Host precedence: `--host` > `MUSIC_SERVER_HOST` > `config.json` > `127.0.0.1`
+- IPv4 host precedence: `--host` > `MUSIC_SERVER_HOST` > `config.json` > `127.0.0.1`
+- IPv6 host precedence: `--host-ipv6` > `MUSIC_SERVER_HOST_IPV6` > `config.json` > `::1`
 - Missing keys are written back with defaults; existing values are never overwritten, so a single
   `--port 9000` run does not make 9000 the new default
 
 Other environment variables: `MUSIC_SERVER_SECRET_KEY`, `MUSIC_SERVER_ADMIN_ONLY_CREATE`,
 `MUSIC_SERVER_CORS_ORIGINS`, `MUSIC_SERVER_DEBUG`, `MUSIC_SERVER_DATA_DIR`,
-`MUSIC_SERVER_ENABLE_DOCS`.
+`MUSIC_SERVER_ENABLE_DOCS`, `MUSIC_SERVER_HOST_IPV6`.
 
 ## Frontend integration
 

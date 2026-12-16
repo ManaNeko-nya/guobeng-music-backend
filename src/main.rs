@@ -22,7 +22,7 @@ mod state;
 mod timeutil;
 
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -54,9 +54,12 @@ use crate::state::AppState;
 #[derive(Debug, Parser)]
 #[command(name = "guobeng-music-server", version, about = "个人音乐库后端")]
 struct Cli {
-    /// 监听地址，默认 127.0.0.1
+    /// IPv4 监听地址，默认 127.0.0.1；留空关闭 IPv4
     #[arg(long)]
     host: Option<String>,
+    /// IPv6 监听地址，默认 ::1；留空关闭 IPv6
+    #[arg(long)]
+    host_ipv6: Option<String>,
     /// 监听端口，默认取 config.json 的 backend_port（否则 8000）
     #[arg(long)]
     port: Option<u16>,
@@ -100,6 +103,7 @@ fn run() -> Result<(), String> {
         base_dir: cli.base_dir.clone(),
         data_dir: cli.data_dir.clone(),
         host: cli.host.clone(),
+        host_ipv6: cli.host_ipv6.clone(),
         port: cli.port,
         debug: cli.debug,
         admin_only_create: cli.admin_only_create,
@@ -429,51 +433,106 @@ async fn serve(pool: SqlitePool, settings: Settings) -> Result<(), String> {
         .layer(cors_layer(&settings))
         .with_state(state);
 
-    let address = format!("{}:{}", settings.host, settings.port);
-    let listener = bind_listener(&address).await?;
+    let addresses = listen_addresses(&settings);
+    let listeners = bind_listeners(&addresses, settings.port).await?;
+    let urls = addresses
+        .iter()
+        .map(|host| format!("http://{}:{}{}", display_host(host), settings.port, API_PREFIX))
+        .collect::<Vec<_>>()
+        .join("  |  ");
 
-    println!(
-        "{APP_NAME} {API_VERSION} 已启动：http://{}:{}{}",
-        display_host(&settings.host),
-        settings.port,
-        API_PREFIX
-    );
+    println!("{APP_NAME} {API_VERSION} 已启动：{urls}");
     println!("数据库：{}", settings.database_path.display());
     println!("媒体目录：{}", settings.media_dir.display());
-    println!("健康检查：http://{}:{}/health", display_host(&settings.host), settings.port);
+    let health_urls = addresses
+        .iter()
+        .map(|host| format!("http://{}:{}/health", display_host(host), settings.port))
+        .collect::<Vec<_>>()
+        .join("  |  ");
+    println!("健康检查：{health_urls}");
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .map_err(|err| format!("服务异常退出：{err}"))?;
+    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let signal_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        println!("\n正在停止服务…");
+        let _ = signal_tx.send(true);
+    });
+
+    let mut tasks = Vec::with_capacity(listeners.len());
+    for listener in listeners {
+        let app = app.clone();
+        let mut shutdown_rx = shutdown_tx.subscribe();
+        tasks.push(tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+                .with_graceful_shutdown(async move {
+                    while !*shutdown_rx.borrow() {
+                        if shutdown_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await
+        }));
+    }
+    for task in tasks {
+        task.await
+            .map_err(|err| format!("服务任务异常：{err}"))?
+            .map_err(|err| format!("服务异常退出：{err}"))?;
+    }
 
     tracing::info!("服务已停止");
     Ok(())
+}
+
+fn listen_addresses(settings: &crate::settings::Settings) -> Vec<String> {
+    let mut addresses = Vec::new();
+    if !settings.host.is_empty() {
+        addresses.push(settings.host.clone());
+    }
+    if !settings.host_ipv6.is_empty() {
+        addresses.push(settings.host_ipv6.clone());
+    }
+    addresses
 }
 
 fn display_host(host: &str) -> String {
     match host {
         "0.0.0.0" => "127.0.0.1".to_string(),
         "::" => "[::1]".to_string(),
+        value if value.parse::<IpAddr>().map(|ip| ip.is_ipv6()).unwrap_or(false) => {
+            format!("[{value}]")
+        }
         value => value.to_string(),
     }
 }
 
-/// 绑定监听并开启 TCP keepalive：客户端切网或进程消失后，内核能回收半开连接，
-/// 避免文件描述符随运行时间累积。
+fn bind_address(host: &str, port: u16) -> String {
+    if host.parse::<IpAddr>().map(|ip| ip.is_ipv6()).unwrap_or(false) {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+async fn bind_listeners(
+    addresses: &[String],
+    port: u16,
+) -> Result<Vec<tokio::net::TcpListener>, String> {
+    let mut listeners = Vec::with_capacity(addresses.len());
+    for host in addresses {
+        let address = bind_address(host, port);
+        listeners.push(bind_listener(&address).await?);
+    }
+    Ok(listeners)
+}
+
+/// 绑定单个监听并开启 TCP keepalive；IPv6 socket 强制只处理 IPv6，
+/// 由独立的 IPv4 socket 负责 IPv4，避免系统默认双栈策略导致二选一。
 async fn bind_listener(address: &str) -> Result<tokio::net::TcpListener, String> {
-    let addr: SocketAddr = match address.parse() {
-        Ok(addr) => addr,
-        Err(_) => {
-            tracing::warn!("监听地址不是 IP，跳过 keepalive：{address}");
-            return tokio::net::TcpListener::bind(address)
-                .await
-                .map_err(|err| format!("无法监听 {address}：{err}"));
-        }
-    };
+    let addr: SocketAddr = address
+        .parse()
+        .map_err(|err| format!("监听地址不是合法 IP：{address}（{err}）"))?;
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -482,6 +541,11 @@ async fn bind_listener(address: &str) -> Result<tokio::net::TcpListener, String>
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
         .map_err(|err| format!("无法创建监听套接字：{err}"))?;
     let _ = socket.set_reuse_address(true);
+    if addr.is_ipv6() {
+        socket
+            .set_only_v6(true)
+            .map_err(|err| format!("无法设置 IPv6-only 监听：{err}"))?;
+    }
     socket
         .set_nonblocking(true)
         .map_err(|err| format!("无法设置非阻塞：{err}"))?;
@@ -502,11 +566,6 @@ async fn bind_listener(address: &str) -> Result<tokio::net::TcpListener, String>
     let std_listener: std::net::TcpListener = socket.into();
     tokio::net::TcpListener::from_std(std_listener)
         .map_err(|err| format!("无法注册监听套接字：{err}"))
-}
-
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    println!("\n正在停止服务…");
 }
 
 async fn not_found(method: Method, uri: axum::http::Uri) -> Response {

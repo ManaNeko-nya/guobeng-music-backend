@@ -1,6 +1,6 @@
 # Guobeng Music Server API 文档
 
-> 版本：2.10.0 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
+> 版本：2.11.0 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
 >
 > 音乐库层级：**艺人 Artist → 专辑 Album → 歌曲 Track**；歌词以 LRC 文本保存在歌曲上。
 > 前端服务只通过本文档的 JSON API 访问后端；安卓端同样直接调用这些接口。
@@ -604,12 +604,16 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
     "allow_registration": true,
     "allow_user_audio_upload": true,
     "backend_port": 8000,
-    "host": "127.0.0.1"
+    "host": "127.0.0.1",
+    "host_ipv6": "::1"
   }
   ```
   - 业务开关（`allow_*`）修改后立即生效；
   - 端口与监听地址只在启动时读取；
     端口优先级：`--port` > `MUSIC_SERVER_PORT` > 本文件 > 8000；
-    地址优先级：`--host` > `MUSIC_SERVER_HOST` > 本文件 > `127.0.0.1`；
+    IPv4 地址优先级：`--host` > `MUSIC_SERVER_HOST` > 本文件 > `127.0.0.1`；
+    IPv6 地址优先级：`--host-ipv6` > `MUSIC_SERVER_HOST_IPV6` > 本文件 > `::1`；
+  - `host` 与 `host_ipv6` 同时监听。对外双栈填 `0.0.0.0` 与 `::`；
+    任一地址为空字符串则关闭对应地址族，但不能两个都空；
   - 缺键时按默认值补写回文件，已有值不动。
-- 环境变量：`MUSIC_SERVER_HOST/PORT/SECRET_KEY/ADMIN_ONLY_CREATE/CORS_ORIGINS/DEBUG/DATA_DIR/ENABLE_DOCS`。
+- 环境变量：`MUSIC_SERVER_HOST/HOST_IPV6/PORT/SECRET_KEY/ADMIN_ONLY_CREATE/CORS_ORIGINS/DEBUG/DATA_DIR/ENABLE_DOCS`。

@@ -1,6 +1,6 @@
 [package]
 name = "guobeng-music-server"
-version = "2.10.0"
+version = "2.11.0"
 edition = "2021"
 rust-version = "1.80"
 description = "个人音乐库后端：艺人 / 专辑 / 歌曲 / 歌词 / 收藏 / 历史 / 账户"
@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "io-util", "sync"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors"] }

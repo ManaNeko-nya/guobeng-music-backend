@@ -5,6 +5,7 @@
 
 use std::{
     fs,
+    net::IpAddr,
     path::{Path, PathBuf},
 };
 
@@ -14,7 +15,7 @@ use serde_json::{Map, Value};
 
 pub const APP_NAME: &str = "Guobeng Music Server";
 pub const API_PREFIX: &str = "/api/v1";
-pub const API_VERSION: &str = "2.10.0";
+pub const API_VERSION: &str = "2.11.0";
 
 pub const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 pub const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus"];
@@ -24,12 +25,14 @@ pub const MAX_AUDIO_SIZE: u64 = 1024 * 1024 * 1024;
 
 const DEFAULT_PORT: u16 = 8000;
 const DEFAULT_HOST: &str = "127.0.0.1";
+const DEFAULT_HOST_IPV6: &str = "::1";
 
 #[derive(Debug, Default)]
 pub struct Overrides {
     pub base_dir: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
     pub host: Option<String>,
+    pub host_ipv6: Option<String>,
     pub port: Option<u16>,
     pub debug: bool,
     pub admin_only_create: bool,
@@ -40,6 +43,8 @@ pub struct Overrides {
 pub struct Settings {
     pub debug: bool,
     pub host: String,
+    /// 空串表示关闭 IPv6 监听；非空时必须填写 IPv6 地址。
+    pub host_ipv6: String,
     pub port: u16,
     pub base_dir: PathBuf,
     pub data_dir: PathBuf,
@@ -88,7 +93,17 @@ impl Settings {
             .host
             .or_else(|| env_string("MUSIC_SERVER_HOST"))
             .or_else(|| config_string(&config, "host"))
-            .unwrap_or_else(|| DEFAULT_HOST.to_string());
+            .unwrap_or_else(|| DEFAULT_HOST.to_string())
+            .trim()
+            .to_string();
+        let host_ipv6 = overrides
+            .host_ipv6
+            .or_else(|| env_string("MUSIC_SERVER_HOST_IPV6"))
+            .or_else(|| config_string(&config, "host_ipv6"))
+            .unwrap_or_else(|| DEFAULT_HOST_IPV6.to_string())
+            .trim()
+            .to_string();
+        validate_bind_addresses(&host, &host_ipv6)?;
 
         let debug = overrides.debug || env_flag("MUSIC_SERVER_DEBUG");
         let admin_only_create = overrides.admin_only_create
@@ -111,6 +126,7 @@ impl Settings {
         Ok(Self {
             debug,
             host,
+            host_ipv6,
             port,
             base_dir,
             database_path: data_dir.join("music.db"),
@@ -176,6 +192,30 @@ fn env_flag_default(name: &str, default: bool) -> bool {
 
 fn env_path(name: &str) -> Option<PathBuf> {
     env_string(name).map(PathBuf::from)
+}
+
+/// host 只接受 IPv4，host_ipv6 只接受 IPv6；空串表示关闭对应地址族。
+fn validate_bind_addresses(host: &str, host_ipv6: &str) -> Result<(), String> {
+    if host.is_empty() && host_ipv6.is_empty() {
+        return Err("host 与 host_ipv6 不能同时为空".to_string());
+    }
+    if !host.is_empty() {
+        match host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(_)) => {}
+            Ok(IpAddr::V6(_)) => return Err(format!("host 必须是 IPv4 地址，当前为：{host}")),
+            Err(_) => return Err(format!("host 不是合法 IP 地址：{host}")),
+        }
+    }
+    if !host_ipv6.is_empty() {
+        match host_ipv6.parse::<IpAddr>() {
+            Ok(IpAddr::V6(_)) => {}
+            Ok(IpAddr::V4(_)) => {
+                return Err(format!("host_ipv6 必须是 IPv6 地址，当前为：{host_ipv6}"))
+            }
+            Err(_) => return Err(format!("host_ipv6 不是合法 IP 地址：{host_ipv6}")),
+        }
+    }
+    Ok(())
 }
 
 /// 端口优先级：命令行 > MUSIC_SERVER_PORT > config.json backend_port > 8000。
@@ -267,6 +307,9 @@ pub fn ensure_config(base_dir: &Path) {
     }
     if !map.contains_key("host") {
         map.insert("host".to_string(), Value::from(DEFAULT_HOST));
+    }
+    if !map.contains_key("host_ipv6") {
+        map.insert("host_ipv6".to_string(), Value::from(DEFAULT_HOST_IPV6));
     }
 
     if existed && before == map {
