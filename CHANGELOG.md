@@ -3,6 +3,18 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，
 版本号使用 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- 新增 `allow_guest` 运行时开关（默认 `true`，热加载）。设为 `false` 后，除登录/注册/刷新外
+  的所有请求（含 `/media/*`、`/health`、`/docs`）都要求有效 access token，否则返回 401。
+
+### Changed
+
+- CORS 默认不再放行所有 Origin：未设置 `MUSIC_SERVER_CORS_ORIGINS` 时不返回
+  `Access-Control-Allow-Origin`，浏览器跨域调用被拒绝；需要网页调用时显式配置白名单。
+
 ## [2.11.0] - 2026-12-16
 
 ### Added

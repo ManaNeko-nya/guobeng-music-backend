@@ -121,7 +121,7 @@ impl Settings {
                     .collect::<Vec<_>>()
             })
             .filter(|list| !list.is_empty())
-            .unwrap_or_else(|| vec!["*".to_string()]);
+            .unwrap_or_default();
 
         Ok(Self {
             debug,
@@ -297,7 +297,7 @@ pub fn ensure_config(base_dir: &Path) {
     let mut map = read_config_object(&path);
     let before = map.clone();
 
-    for key in ["allow_registration", "allow_user_audio_upload"] {
+    for key in ["allow_registration", "allow_user_audio_upload", "allow_guest"] {
         if !map.contains_key(key) {
             map.insert(key.to_string(), Value::Bool(true));
         }

@@ -71,7 +71,9 @@
 **运维**
 
 - `config.json` 缺键时按默认值补写回文件，用户能看到全部可配置项
-- `allow_registration`、`allow_user_audio_upload` **热加载**，改完即时生效不用重启
+- `allow_registration`、`allow_user_audio_upload`、`allow_guest` **热加载**，改完即时生效不用重启
+- `allow_guest=false` 时除登录/注册/刷新外全部接口（含 `/media` 媒体、`/health`、`/docs`）都要求令牌
+- 默认不信任任何跨域 Origin；需放行网页调用时用 `MUSIC_SERVER_CORS_ORIGINS` 列白名单（逗号分隔）
 - `/health` 健康检查（根路径，不在 `/api/v1` 下）：公开只回 `status`，版本与统计需管理员令牌或 debug 模式；`/docs` 是契约入口，完整契约见 `docs/API.md`
 
 ## 优势与定位
@@ -255,13 +257,17 @@ docker run -d --name guobeng-music \
 {
   "allow_registration": true,
   "allow_user_audio_upload": true,
+  "allow_guest": true,
   "backend_port": 8000,
   "host": "127.0.0.1",
   "host_ipv6": "::1"
 }
 ```
 
-- 两个 `allow_*` 开关**立即生效**，无需重启；root / admin 不受上传开关限制
+- 三个 `allow_*` 开关**立即生效**，无需重启；root / admin 不受上传开关限制
+- `allow_guest=false` 时，除 `/api/v1/auth/login`、`/register`、`/refresh` 外一律要令牌；
+  媒体直链也会失效，APP 若用无Header的组件加载封面/播放音频需自行处理
+- 浏览器跨域默认被拒绝；只放行 `MUSIC_SERVER_CORS_ORIGINS` 里列出的 Origin
 - `backend_port`、`host`、`host_ipv6` 只在启动时读取，改完必须重启
 - `host` 负责 IPv4，`host_ipv6` 负责 IPv6；两者同时监听，默认都是本机回环
 - 对外监听双栈：`host` 填 `0.0.0.0`，`host_ipv6` 填 `::`

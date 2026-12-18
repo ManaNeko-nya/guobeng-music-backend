@@ -44,6 +44,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
 
 use crate::error::AppError;
+use crate::extract::{load_user, AuthenticatedUser};
 use crate::runtime_config::RuntimeConfig;
 use crate::security::{hash_password, LoginRateLimiter};
 use crate::settings::{
@@ -326,6 +327,33 @@ fn cors_layer(settings: &Settings) -> CorsLayer {
 /// 上传类接口读 body 可能很久，单独豁免。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// 游客关闭时的全局门禁。登录流程本身（含刷新令牌）必须放行，
+/// 否则 access token 过期后无法续期，只能反复重新登录。
+async fn guest_gate(
+    State(state): State<AppState>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if state.runtime.get().allow_guest {
+        return next.run(request).await;
+    }
+    let path = request.uri().path();
+    if matches!(
+        path,
+        "/api/v1/auth/login" | "/api/v1/auth/register" | "/api/v1/auth/refresh"
+    ) {
+        return next.run(request).await;
+    }
+    let (mut parts, body) = request.into_parts();
+    match load_user(&parts, &state).await {
+        Some(user) => {
+            parts.extensions.insert(AuthenticatedUser(user));
+            next.run(Request::from_parts(parts, body)).await
+        }
+        None => AppError::unauthorized("请先登录").into_response(),
+    }
+}
+
 async fn request_context(
     State(state): State<AppState>,
     request: Request<axum::body::Body>,
@@ -429,6 +457,7 @@ async fn serve(pool: SqlitePool, settings: Settings) -> Result<(), String> {
     let app = router
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
+        .layer(middleware::from_fn_with_state(state.clone(), guest_gate))
         .layer(middleware::from_fn_with_state(state.clone(), request_context))
         .layer(cors_layer(&settings))
         .with_state(state);

@@ -89,7 +89,14 @@ fn bearer_token(parts: &Parts) -> Option<String> {
     }
 }
 
+/// 全局门禁已验过的用户；同一请求内复用，避免重复查库。
+#[derive(Clone)]
+pub(crate) struct AuthenticatedUser(pub UserRow);
+
 pub async fn load_user(parts: &Parts, state: &AppState) -> Option<UserRow> {
+    if let Some(user) = parts.extensions.get::<AuthenticatedUser>() {
+        return Some(user.0.clone());
+    }
     let token = bearer_token(parts)?;
     let claims = decode_access_token(&token, &state.settings.secret_key)?;
     let user = sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE uuid = ?")

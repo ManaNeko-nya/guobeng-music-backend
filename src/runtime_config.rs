@@ -17,11 +17,17 @@ use crate::settings::read_config_object;
 pub struct Flags {
     pub allow_registration: bool,
     pub allow_user_audio_upload: bool,
+    /// 关闭后除登录/注册/刷新外，所有请求（含媒体、/health、/docs）都要求令牌。
+    pub allow_guest: bool,
 }
 
 impl Default for Flags {
     fn default() -> Self {
-        Self { allow_registration: true, allow_user_audio_upload: true }
+        Self {
+            allow_registration: true,
+            allow_user_audio_upload: true,
+            allow_guest: true,
+        }
     }
 }
 
@@ -70,6 +76,7 @@ fn parse_flags(map: &serde_json::Map<String, Value>) -> Flags {
     for (key, target) in [
         ("allow_registration", &mut flags.allow_registration),
         ("allow_user_audio_upload", &mut flags.allow_user_audio_upload),
+        ("allow_guest", &mut flags.allow_guest),
     ] {
         match map.get(key) {
             Some(Value::Bool(value)) => *target = *value,

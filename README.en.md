@@ -71,7 +71,9 @@ It never needs to know what the database looks like or where files are stored.
 **Operations**
 
 - Missing keys in `config.json` are written back with their defaults, so the file always shows every option
-- `allow_registration` and `allow_user_audio_upload` are **hot-reloaded** — no restart needed
+- `allow_registration`, `allow_user_audio_upload` and `allow_guest` are **hot-reloaded** — no restart needed
+- With `allow_guest=false`, every request except login/register/refresh (including `/media`, `/health` and `/docs`) requires a token
+- No cross-origin access is trusted by default; use `MUSIC_SERVER_CORS_ORIGINS` (comma separated) to whitelist Origins
 - `/health` for liveness (root path, not under `/api/v1`): the public response only carries `status`; version and stats require an admin token or debug mode; `/docs` is the contract entry point, with the full contract in `docs/API.md`
 
 ## Strengths and positioning
@@ -262,13 +264,17 @@ directory (override with `--base-dir` / `--data-dir`), and are created on first 
 {
   "allow_registration": true,
   "allow_user_audio_upload": true,
+  "allow_guest": true,
   "backend_port": 8000,
   "host": "127.0.0.1",
   "host_ipv6": "::1"
 }
 ```
 
-- Both `allow_*` flags take effect **immediately**, no restart. root / admin bypass the upload flag
+- All three `allow_*` flags take effect **immediately**, no restart. root / admin bypass the upload flag
+- With `allow_guest=false`, only `/api/v1/auth/login`, `/register` and `/refresh` stay public;
+  media URLs also require a token, so clients loading covers/audio without headers will break
+- Browser cross-origin calls are denied by default; only Origins in `MUSIC_SERVER_CORS_ORIGINS` are allowed
 - `backend_port`, `host`, and `host_ipv6` are read at startup only; restart after changing them
 - `host` handles IPv4 and `host_ipv6` handles IPv6; both are listened on together, defaulting to loopback
 - For external dual-stack access, set `host` to `0.0.0.0` and `host_ipv6` to `::`

@@ -603,12 +603,16 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
   {
     "allow_registration": true,
     "allow_user_audio_upload": true,
+    "allow_guest": true,
     "backend_port": 8000,
     "host": "127.0.0.1",
     "host_ipv6": "::1"
   }
   ```
   - 业务开关（`allow_*`）修改后立即生效；
+  - `allow_guest=false`：除 `/api/v1/auth/login`、`/register`、`/refresh` 外全部请求要求
+    `Authorization: Bearer <token>`，包括 `/media/*`、`/health`、`/docs`；未带令牌返回 401。
+  - 跨域默认拒绝所有 Origin；仅 `MUSIC_SERVER_CORS_ORIGINS`（逗号分隔）列出的 Origin 会被放行。
   - 端口与监听地址只在启动时读取；
     端口优先级：`--port` > `MUSIC_SERVER_PORT` > 本文件 > 8000；
     IPv4 地址优先级：`--host` > `MUSIC_SERVER_HOST` > 本文件 > `127.0.0.1`；
