@@ -9,6 +9,7 @@
 
 - 新增 `allow_guest` 运行时开关（默认 `true`，热加载）。设为 `false` 后，除登录/注册/刷新外
   的所有请求（含 `/media/*`、`/health`、`/docs`）都要求有效 access token，否则返回 401。
+- `/media/*` 支持 `?token=<access_token>` 鉴权，供图片/播放器组件使用。
 
 ### Changed
 

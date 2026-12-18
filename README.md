@@ -266,7 +266,7 @@ docker run -d --name guobeng-music \
 
 - 三个 `allow_*` 开关**立即生效**，无需重启；root / admin 不受上传开关限制
 - `allow_guest=false` 时，除 `/api/v1/auth/login`、`/register`、`/refresh` 外一律要令牌；
-  媒体直链也会失效，APP 若用无Header的组件加载封面/播放音频需自行处理
+  `/media/*` 额外支持 `?token=<access_token>`，供图片/播放器组件直接使用
 - 浏览器跨域默认被拒绝；只放行 `MUSIC_SERVER_CORS_ORIGINS` 里列出的 Origin
 - `backend_port`、`host`、`host_ipv6` 只在启动时读取，改完必须重启
 - `host` 负责 IPv4，`host_ipv6` 负责 IPv6；两者同时监听，默认都是本机回环
