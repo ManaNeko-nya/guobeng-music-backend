@@ -273,7 +273,8 @@ directory (override with `--base-dir` / `--data-dir`), and are created on first 
 
 - All three `allow_*` flags take effect **immediately**, no restart. root / admin bypass the upload flag
 - With `allow_guest=false`, only `/api/v1/auth/login`, `/register` and `/refresh` stay public;
-  `/media/*` additionally accepts `?token=<access_token>` for image/player components
+  `/media/*` only accepts short-lived signed links (`exp` + `sig`) obtained via authenticated
+  `POST /api/v1/tracks/{id}/audio-link` (duration + 5 min) and `POST /api/v1/media/link` (images, 10 min)
 - Browser cross-origin calls are denied by default; only Origins in `MUSIC_SERVER_CORS_ORIGINS` are allowed
 - `backend_port`, `host`, and `host_ipv6` are read at startup only; restart after changing them
 - `host` handles IPv4 and `host_ipv6` handles IPv6; both are listened on together, defaulting to loopback

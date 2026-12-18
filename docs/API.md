@@ -560,11 +560,26 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 
 ### 12.2 静态媒体
 
-`GET /media/{path}` · 公开 · **根路径**
+`GET /media/{path}?exp=<unix>&sig=<hmac>` · **根路径**
 
 封面、头像、音频文件。支持 `Range` 请求（`206 Partial Content`），音频可拖动/断点续传。
 越界 `Range` 返回 `416`，带 `Content-Range: bytes */总长` 和统一信封的 JSON body。
-私有专辑只限制 JSON 接口可见性；媒体 URL 仍是随机文件名，请勿泄露私有资源链接。
+`allow_guest=false` 时媒体只接受带 `exp`/`sig` 的短期签名链接，不再接受 access token；
+`exp` 过期返回 403，签名不匹配返回 403，缺签名时若带有效 `Authorization: Bearer` 仍放行。
+`allow_guest=true` 时媒体公开，签名参数可忽略。
+
+**换取签名链接**（需按全局门禁带令牌；`allow_guest=true` 时可匿名）
+
+- `POST /api/v1/tracks/{id}/audio-link`（body 为空）：按歌曲 ID 换取音频签名链接；
+  有效期 = 歌曲时长 + 5 分钟，时长未知时 600 秒。`audio_url` 为外部 http(s) 地址时原样返回。
+- `POST /api/v1/media/link`，body `{"path": "/media/covers/..."}`：按媒体路径换取签名链接，
+  图片有效期 10 分钟（600 秒），仅允许 `/media/` 下的路径。
+
+两者成功响应：
+
+```json
+{ "code": 0, "message": "ok", "data": { "url": "/media/...?exp=1766000000&sig=...", "expires_in": 600 } }
+```
 
 ---
 
@@ -612,7 +627,8 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
   - 业务开关（`allow_*`）修改后立即生效；
   - `allow_guest=false`：除 `/api/v1/auth/login`、`/register`、`/refresh` 外全部请求要求
     `Authorization: Bearer <token>`，包括 `/media/*`、`/health`、`/docs`；未带令牌返回 401。
-    `/media/*` 还接受查询参数 `?token=<access_token>`（用于无法设置 Header 的封面/音频组件）。
+    `/media/*` 只接受带 `exp`/`sig` 的短期签名链接，由 `POST /api/v1/tracks/{id}/audio-link`
+    与 `POST /api/v1/media/link` 换取（详见 12.2）。
   - 跨域默认拒绝所有 Origin；仅 `MUSIC_SERVER_CORS_ORIGINS`（逗号分隔）列出的 Origin 会被放行。
   - 端口与监听地址只在启动时读取；
     端口优先级：`--port` > `MUSIC_SERVER_PORT` > 本文件 > 8000；

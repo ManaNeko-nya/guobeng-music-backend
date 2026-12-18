@@ -98,12 +98,7 @@ pub async fn load_user(parts: &Parts, state: &AppState) -> Option<UserRow> {
         return Some(user.0.clone());
     }
     let token = bearer_token(parts)?;
-    load_user_by_token(&token, state).await
-}
-
-/// 媒体直链无法带 Header，允许 `/media/*` 用 `?token=<access_token>`。
-pub async fn load_user_by_token(token: &str, state: &AppState) -> Option<UserRow> {
-    let claims = decode_access_token(token, &state.settings.secret_key)?;
+    let claims = decode_access_token(&token, &state.settings.secret_key)?;
     let user = sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE uuid = ?")
         .bind(&claims.sub)
         .fetch_optional(&state.db)

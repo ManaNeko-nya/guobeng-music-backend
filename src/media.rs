@@ -3,7 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use axum::extract::multipart::Field;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
+use sha2::Sha256;
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
@@ -282,4 +285,74 @@ pub async fn delete_media_file(
             .execute(pool)
             .await;
     }
+}
+
+// --------------------------- 短期签名媒体链接 ---------------------------
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// 图片签名链接有效期。
+pub const IMAGE_LINK_TTL_SECONDS: i64 = 600;
+/// 音频在歌曲时长之外的缓冲时间。
+pub const AUDIO_LINK_EXTRA_SECONDS: i64 = 300;
+/// 未知时长时的音频链接有效期。
+pub const AUDIO_LINK_DEFAULT_SECONDS: i64 = 600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaLinkError {
+    Missing,
+    Expired,
+    Invalid,
+}
+
+fn media_mac(path: &str, exp: i64, secret: &str) -> Option<HmacSha256> {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
+    mac.update(path.as_bytes());
+    mac.update(b"\n");
+    mac.update(exp.to_string().as_bytes());
+    Some(mac)
+}
+
+/// 生成带 `exp` / `sig` 的相对媒体 URL，签名绑定路径与过期时间。
+pub fn sign_media_url(path: &str, ttl_seconds: i64, secret: &str) -> Option<(String, i64)> {
+    if !path.starts_with("/media/") || path.contains('?') || path.contains('#') {
+        return None;
+    }
+    let ttl = ttl_seconds.max(1);
+    let exp = chrono::Utc::now().timestamp() + ttl;
+    let mac = media_mac(path, exp, secret)?;
+    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    Some((format!("{path}?exp={exp}&sig={sig}"), ttl))
+}
+
+/// 校验 `/media/*` 查询串里的 `exp` / `sig`。
+pub fn verify_media_query(
+    path: &str,
+    query: Option<&str>,
+    secret: &str,
+) -> Result<(), MediaLinkError> {
+    let query = query.ok_or(MediaLinkError::Missing)?;
+    let mut exp: Option<i64> = None;
+    let mut sig: Option<&str> = None;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        match key {
+            "exp" => exp = value.parse::<i64>().ok(),
+            "sig" => sig = Some(value),
+            _ => {}
+        }
+    }
+    let (Some(exp), Some(sig)) = (exp, sig) else {
+        return Err(MediaLinkError::Missing);
+    };
+    if exp < chrono::Utc::now().timestamp() {
+        return Err(MediaLinkError::Expired);
+    }
+    let Ok(raw) = URL_SAFE_NO_PAD.decode(sig) else {
+        return Err(MediaLinkError::Invalid);
+    };
+    let mac = media_mac(path, exp, secret).ok_or(MediaLinkError::Invalid)?;
+    mac.verify_slice(&raw).map_err(|_| MediaLinkError::Invalid)
 }

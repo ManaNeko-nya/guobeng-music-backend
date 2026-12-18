@@ -44,7 +44,8 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
 
 use crate::error::AppError;
-use crate::extract::{load_user, load_user_by_token, AuthenticatedUser};
+use crate::extract::{load_user, AuthenticatedUser};
+use crate::media::{verify_media_query, MediaLinkError};
 use crate::runtime_config::RuntimeConfig;
 use crate::security::{hash_password, LoginRateLimiter};
 use crate::settings::{
@@ -345,27 +346,25 @@ async fn guest_gate(
         return next.run(request).await;
     }
     let (mut parts, body) = request.into_parts();
-    let mut user = load_user(&parts, &state).await;
-    if user.is_none() && parts.uri.path().starts_with("/media/") {
-        if let Some(token) = query_token(parts.uri.query()) {
-            user = load_user_by_token(token, &state).await;
+    if parts.uri.path().starts_with("/media/") {
+        match verify_media_query(parts.uri.path(), parts.uri.query(), &state.settings.secret_key) {
+            Ok(()) => return next.run(Request::from_parts(parts, body)).await,
+            Err(MediaLinkError::Expired) => {
+                return AppError::forbidden("媒体链接已过期，请重新获取").into_response()
+            }
+            Err(MediaLinkError::Invalid) => {
+                return AppError::forbidden("媒体链接无效").into_response()
+            }
+            Err(MediaLinkError::Missing) => {}
         }
     }
-    match user {
+    match load_user(&parts, &state).await {
         Some(user) => {
             parts.extensions.insert(AuthenticatedUser(user));
             next.run(Request::from_parts(parts, body)).await
         }
         None => AppError::unauthorized("请先登录").into_response(),
     }
-}
-
-/// 从查询串里取 `token`；JWT 只含 URL 安全字符，不需要再解码。
-fn query_token(query: Option<&str>) -> Option<&str> {
-    query?.split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=')?;
-        (key == "token" && !value.is_empty()).then_some(value)
-    })
 }
 
 async fn request_context(
