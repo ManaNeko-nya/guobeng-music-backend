@@ -247,7 +247,7 @@ pub async fn tracks_with_album(
     let rows = query.fetch_all(db).await?;
     let mut outs = build_tracks(db, &rows).await?;
     let album_ids: Vec<i64> = rows.iter().map(|row| row.album_id).collect();
-    let mut albums = albums_brief(db, &album_ids).await?;
+    let albums = albums_brief(db, &album_ids).await?;
 
     let mut map = HashMap::with_capacity(rows.len());
     for row in &rows {
@@ -256,7 +256,7 @@ pub async fn tracks_with_album(
                 row.id,
                 TrackWithAlbum {
                     base,
-                    album: albums.remove(&row.album_id),
+                    album: albums.get(&row.album_id).cloned(),
                 },
             );
         }
