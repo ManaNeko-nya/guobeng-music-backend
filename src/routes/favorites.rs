@@ -41,73 +41,57 @@ pub fn lists_router() -> Router<AppState> {
         .route("/favorite-lists/{list_id}/order", put(reorder_list_tracks))
 }
 
-fn visible_favorite_sql() -> String {
-    crate::services::visible_album_of_track_sql("f.track_id")
-}
-
 // ------------------------------ 收藏列表 ------------------------------
 
 async fn list_favorite_lists(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<crate::error::ApiOk<Vec<FavoriteListOut>>> {
-    let rows = sqlx::query_as::<_, FavoriteListRow>(
-        "SELECT id, name, position, created_at, updated_at FROM favorite_lists
-         WHERE user_id = ? ORDER BY position, id",
+    let (uid, admin) = crate::services::viewer_params(Some(&user));
+    let rows = sqlx::query_as::<
+        _,
+        (i64, String, i64, Option<String>, String, String),
+    >(
+        "SELECT fl.id, fl.name,
+                (SELECT COUNT(*)
+                 FROM favorite_items fi
+                 JOIN favorites f ON f.id = fi.favorite_id
+                 JOIN tracks t ON t.id = f.track_id
+                 JOIN albums al ON al.id = t.album_id
+                 WHERE fi.list_id = fl.id AND f.user_id = ?
+                   AND (al.is_public = 1 OR al.owner_id = ? OR ? = 1)),
+                (SELECT al.cover_url
+                 FROM favorite_items fi
+                 JOIN favorites f ON f.id = fi.favorite_id
+                 JOIN tracks t ON t.id = f.track_id
+                 JOIN albums al ON al.id = t.album_id
+                 WHERE fi.list_id = fl.id AND f.user_id = ?
+                   AND (al.is_public = 1 OR al.owner_id = ? OR ? = 1)
+                 ORDER BY fi.position, fi.id LIMIT 1),
+                fl.created_at, fl.updated_at
+         FROM favorite_lists fl
+         WHERE fl.user_id = ?
+         ORDER BY fl.position, fl.id",
     )
+    .bind(user.id)
+    .bind(uid)
+    .bind(admin)
+    .bind(user.id)
+    .bind(uid)
+    .bind(admin)
     .bind(user.id)
     .fetch_all(&state.db)
     .await?;
-    let list_ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
-
-    let mut counts: HashMap<i64, i64> = HashMap::new();
-    let mut covers: HashMap<i64, Option<String>> = HashMap::new();
-    if !list_ids.is_empty() {
-        let marks = crate::sqlutil::placeholders(list_ids.len());
-        let sql = format!(
-            "SELECT fi.list_id, COUNT(fi.id)
-             FROM favorite_items fi JOIN favorites f ON f.id = fi.favorite_id
-             WHERE fi.list_id IN ({marks}) AND f.user_id = ? AND {}
-             GROUP BY fi.list_id",
-            visible_favorite_sql()
-        );
-        let mut query = sqlx::query_as::<_, (i64, i64)>(&sql);
-        for id in &list_ids {
-            query = query.bind(id);
-        }
-        let (uid, admin) = crate::services::viewer_params(Some(&user));
-        for (list_id, count) in query.bind(uid).bind(admin).fetch_all(&state.db).await? {
-            counts.insert(list_id, count);
-        }
-
-        let sql = format!(
-            "SELECT fi.list_id, al.cover_url
-             FROM favorite_items fi
-             JOIN favorites f ON f.id = fi.favorite_id
-             JOIN tracks t ON t.id = f.track_id
-             JOIN albums al ON al.id = t.album_id
-             WHERE fi.list_id IN ({marks}) AND f.user_id = ? AND {}
-             ORDER BY fi.list_id, fi.position, fi.id",
-            visible_favorite_sql()
-        );
-        let mut query = sqlx::query_as::<_, (i64, Option<String>)>(&sql);
-        for id in &list_ids {
-            query = query.bind(id);
-        }
-        for (list_id, cover) in query.bind(uid).bind(admin).fetch_all(&state.db).await? {
-            covers.entry(list_id).or_insert(cover);
-        }
-    }
 
     Ok(ok(rows
-        .iter()
-        .map(|row| FavoriteListOut {
-            id: row.id,
-            name: row.name.clone(),
-            count: counts.get(&row.id).copied().unwrap_or(0),
-            cover_url: covers.get(&row.id).cloned().flatten(),
-            created_at: to_iso(&row.created_at),
-            updated_at: to_iso(&row.updated_at),
+        .into_iter()
+        .map(|(id, name, count, cover_url, created_at, updated_at)| FavoriteListOut {
+            id,
+            name,
+            count,
+            cover_url,
+            created_at: to_iso(&created_at),
+            updated_at: to_iso(&updated_at),
         })
         .collect()))
 }
@@ -398,42 +382,54 @@ async fn list_favorites(
     ApiQuery(query): ApiQuery<FavoriteQuery>,
 ) -> ApiResult<crate::error::ApiOk<Page<FavoriteOut>>> {
     let (uid, admin) = crate::services::viewer_params(Some(&user));
-    let mut filter = format!("WHERE f.user_id = ? AND {}", visible_favorite_sql());
-    let mut params: Vec<i64> = vec![user.id, uid, admin];
-    let mut order = "ORDER BY COALESCE(f.collected_at, f.created_at) DESC, f.id DESC".to_string();
-
+    let (from_where, order) = match query.list_id {
+        Some(list_id) => {
+            get_list_or_404(&state, user.id, list_id).await?;
+            (
+                "FROM favorite_items fi
+                 JOIN favorites f ON f.id = fi.favorite_id
+                 JOIN tracks t ON t.id = f.track_id
+                 JOIN albums al ON al.id = t.album_id
+                 WHERE fi.list_id = ? AND f.user_id = ?
+                   AND (al.is_public = 1 OR al.owner_id = ? OR ? = 1)"
+                    .to_string(),
+                "ORDER BY fi.position, fi.id",
+            )
+        }
+        None => (
+            "FROM favorites f
+             JOIN tracks t ON t.id = f.track_id
+             JOIN albums al ON al.id = t.album_id
+             WHERE f.user_id = ? AND (al.is_public = 1 OR al.owner_id = ? OR ? = 1)"
+                .to_string(),
+            "ORDER BY COALESCE(f.collected_at, f.created_at) DESC, f.id DESC",
+        ),
+    };
+    let mut params: Vec<i64> = Vec::with_capacity(4);
     if let Some(list_id) = query.list_id {
-        get_list_or_404(&state, user.id, list_id).await?;
-        filter.push_str(" AND f.id IN (SELECT favorite_id FROM favorite_items WHERE list_id = ?)");
         params.push(list_id);
-        order = "ORDER BY (SELECT position FROM favorite_items fi WHERE fi.favorite_id = f.id AND fi.list_id = ?), \
-                 (SELECT id FROM favorite_items fi WHERE fi.favorite_id = f.id AND fi.list_id = ?)"
-            .to_string();
     }
+    params.extend([user.id, uid, admin]);
 
-    let count_sql = format!("SELECT COUNT(*) FROM favorites f {filter}");
+    let count_sql = format!("SELECT COUNT(*) {from_where}");
     let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql);
     for value in &params {
         count_query = count_query.bind(value);
     }
     let total = count_query.fetch_one(&state.db).await?;
 
-    let mut page_params = params.clone();
-    if let Some(list_id) = query.list_id {
-        page_params.push(list_id);
-        page_params.push(list_id);
-    }
-    page_params.push(pagination.page_size);
-    page_params.push(pagination.offset());
-
     let sql = format!(
-        "SELECT f.id, f.track_id, f.collected_at, f.created_at FROM favorites f {filter} {order} LIMIT ? OFFSET ?"
+        "SELECT f.id, f.track_id, f.collected_at, f.created_at {from_where} {order} LIMIT ? OFFSET ?"
     );
     let mut page_query = sqlx::query_as::<_, FavoriteRow>(&sql);
-    for value in &page_params {
+    for value in &params {
         page_query = page_query.bind(value);
     }
-    let rows = page_query.fetch_all(&state.db).await?;
+    let rows = page_query
+        .bind(pagination.page_size)
+        .bind(pagination.offset())
+        .fetch_all(&state.db)
+        .await?;
 
     let favorite_ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
     let mut memberships: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -452,7 +448,7 @@ async fn list_favorites(
     }
 
     let track_ids: Vec<i64> = rows.iter().map(|row| row.track_id).collect();
-    let tracks = hydrate::tracks_with_album(&state.db, &track_ids).await?;
+    let mut tracks = hydrate::tracks_with_album(&state.db, &track_ids).await?;
 
     let items = rows
         .iter()
@@ -461,8 +457,8 @@ async fn list_favorites(
             track_id: row.track_id,
             created_at: to_iso(&row.created_at),
             collected_at: row.collected_at.as_deref().map(to_iso),
-            list_ids: memberships.get(&row.id).cloned().unwrap_or_default(),
-            track: tracks.get(&row.track_id).cloned(),
+            list_ids: memberships.remove(&row.id).unwrap_or_default(),
+            track: tracks.remove(&row.track_id),
         })
         .collect();
 
@@ -577,14 +573,14 @@ async fn add_favorite(
     let row = find_favorite(&state, user.id, track.id)
         .await?
         .ok_or_else(|| AppError::not_found("尚未收藏该歌曲"))?;
-    let tracks = hydrate::tracks_with_album(&state.db, &[row.track_id]).await?;
+    let mut tracks = hydrate::tracks_with_album(&state.db, &[row.track_id]).await?;
     Ok(ok(FavoriteOut {
         id: row.id,
         track_id: row.track_id,
         created_at: to_iso(&row.created_at),
         collected_at: row.collected_at.as_deref().map(to_iso),
         list_ids: list_ids_of(&state, row.id).await?,
-        track: tracks.get(&row.track_id).cloned(),
+        track: tracks.remove(&row.track_id),
     }))
 }
 
@@ -628,14 +624,14 @@ async fn update_favorite(
     let row = find_favorite(&state, user.id, track_id)
         .await?
         .ok_or_else(|| AppError::not_found("尚未收藏该歌曲"))?;
-    let tracks = hydrate::tracks_with_album(&state.db, &[row.track_id]).await?;
+    let mut tracks = hydrate::tracks_with_album(&state.db, &[row.track_id]).await?;
     Ok(ok(FavoriteOut {
         id: row.id,
         track_id: row.track_id,
         created_at: to_iso(&row.created_at),
         collected_at: row.collected_at.as_deref().map(to_iso),
         list_ids: list_ids_of(&state, row.id).await?,
-        track: tracks.get(&row.track_id).cloned(),
+        track: tracks.remove(&row.track_id),
     }))
 }
 
@@ -710,14 +706,32 @@ async fn check_batch(
     let sql = format!(
         "SELECT f.id, f.track_id, f.collected_at, f.created_at
          FROM favorites f
-         WHERE f.user_id = ? AND f.track_id IN ({marks}) AND {}",
-        visible_favorite_sql()
+         JOIN tracks t ON t.id = f.track_id
+         JOIN albums al ON al.id = t.album_id
+         WHERE f.user_id = ? AND f.track_id IN ({marks})
+           AND (al.is_public = 1 OR al.owner_id = ? OR ? = 1)"
     );
     let mut db_query = sqlx::query_as::<_, FavoriteRow>(&sql).bind(user.id);
     for id in &ids {
         db_query = db_query.bind(id);
     }
     let rows = db_query.bind(uid).bind(admin).fetch_all(&state.db).await?;
+
+    let favorite_ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+    let mut memberships: HashMap<i64, Vec<i64>> = HashMap::new();
+    if !favorite_ids.is_empty() {
+        let marks = crate::sqlutil::placeholders(favorite_ids.len());
+        let sql = format!(
+            "SELECT favorite_id, list_id FROM favorite_items WHERE favorite_id IN ({marks}) ORDER BY list_id"
+        );
+        let mut query = sqlx::query_as::<_, (i64, i64)>(&sql);
+        for id in &favorite_ids {
+            query = query.bind(id);
+        }
+        for (favorite_id, list_id) in query.fetch_all(&state.db).await? {
+            memberships.entry(favorite_id).or_default().push(list_id);
+        }
+    }
 
     let mut by_track: HashMap<i64, FavoriteRow> =
         rows.into_iter().map(|row| (row.track_id, row)).collect();
@@ -730,7 +744,7 @@ async fn check_batch(
         result.push(FavoriteCheck {
             track_id,
             favorited: true,
-            list_ids: list_ids_of(&state, favorite.id).await?,
+            list_ids: memberships.remove(&favorite.id).unwrap_or_default(),
             collected_at: favorite.collected_at.as_deref().map(to_iso),
         });
     }

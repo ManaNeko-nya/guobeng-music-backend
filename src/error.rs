@@ -81,14 +81,21 @@ impl std::fmt::Display for AppError {
 
 impl std::error::Error for AppError {}
 
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    code: u16,
+    message: &'a str,
+    data: &'a Option<Value>,
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status;
-        let body = json!({
-            "code": self.status.as_u16(),
-            "message": self.message,
-            "data": self.data,
-        });
+        let body = ErrorBody {
+            code: status.as_u16(),
+            message: &self.message,
+            data: &self.data,
+        };
         let mut response = (status, Json(body)).into_response();
         if let Some(seconds) = self.retry_after {
             if let Ok(value) = axum::http::HeaderValue::from_str(&seconds.to_string()) {
@@ -157,16 +164,20 @@ pub type ApiResult<T> = Result<T, AppError>;
 /// 成功响应包装：`ApiOk(value)` 序列化为 `{code:0, message:"ok", data:value}`。
 pub struct ApiOk<T>(pub T);
 
+#[derive(Serialize)]
+struct OkBody<'a, T: Serialize> {
+    code: u16,
+    message: &'static str,
+    data: &'a T,
+}
+
 impl<T: Serialize> IntoResponse for ApiOk<T> {
     fn into_response(self) -> Response {
-        match serde_json::to_value(&self.0) {
-            Ok(value) => (StatusCode::OK, Json(json!({ "code": 0, "message": "ok", "data": value })))
-                .into_response(),
-            Err(err) => {
-                tracing::error!("响应序列化失败：{err}");
-                AppError::internal("服务器内部错误").into_response()
-            }
-        }
+        (
+            StatusCode::OK,
+            Json(OkBody { code: 0, message: "ok", data: &self.0 }),
+        )
+            .into_response()
     }
 }
 

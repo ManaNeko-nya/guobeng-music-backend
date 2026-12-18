@@ -145,6 +145,8 @@ CREATE TABLE IF NOT EXISTS favorites (
     UNIQUE (user_id, track_id)
 );
 CREATE INDEX IF NOT EXISTS ix_favorites_track ON favorites(track_id);
+CREATE INDEX IF NOT EXISTS ix_favorites_user_recent
+    ON favorites(user_id, COALESCE(collected_at, created_at) DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS favorite_items (
     id          INTEGER PRIMARY KEY,
@@ -201,6 +203,7 @@ pub async fn init(settings: &Settings) -> Result<SqlitePool, String> {
     .foreign_keys(true)
     .journal_mode(SqliteJournalMode::Wal)
     .synchronous(SqliteSynchronous::Normal)
+    .pragma("temp_store", "MEMORY")
     .busy_timeout(Duration::from_secs(15));
 
     let pool = SqlitePoolOptions::new()

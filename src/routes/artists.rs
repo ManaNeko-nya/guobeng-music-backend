@@ -79,8 +79,8 @@ async fn query_artists_relaxed(
 
     let mut ranked: Vec<(crate::search::Rank, &ArtistRow)> = Vec::new();
     for row in &rows {
-        let secondary = row.bio.clone().unwrap_or_default();
-        if let Some(rank) = crate::search::rank(&chars, &tokens, field, &row.name, &secondary) {
+        let secondary = row.bio.as_deref().unwrap_or("");
+        if let Some(rank) = crate::search::rank(&chars, &tokens, field, &row.name, secondary) {
             ranked.push((rank, row));
         }
     }
@@ -88,18 +88,13 @@ async fn query_artists_relaxed(
 
     let total = ranked.len() as i64;
     let start = pagination.offset().max(0) as usize;
-    let page_rows: Vec<ArtistRow> = ranked
+    let items: Vec<ArtistBrief> = ranked
         .iter()
         .skip(start)
         .take(pagination.page_size.max(0) as usize)
-        .map(|(_, row)| (*row).clone())
+        .map(|(_, row)| ArtistBrief::from(*row))
         .collect();
-    Ok(Page::new(
-        briefs(&page_rows),
-        total,
-        pagination.page,
-        pagination.page_size,
-    ))
+    Ok(Page::new(items, total, pagination.page, pagination.page_size))
 }
 
 pub(crate) async fn query_artists(
@@ -206,8 +201,9 @@ async fn artist_albums(
         query = query.bind(value);
     }
     let rows = query.fetch_all(&state.db).await?;
-    let albums = hydrate::albums_brief(&state.db, &rows.iter().map(|row| row.id).collect::<Vec<_>>()).await?;
-    Ok(rows.iter().filter_map(|row| albums.get(&row.id).cloned()).collect())
+    let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+    let mut albums = hydrate::albums_brief(&state.db, &ids).await?;
+    Ok(rows.into_iter().filter_map(|row| albums.remove(&row.id)).collect())
 }
 
 async fn get_artist(
@@ -265,8 +261,8 @@ async fn artist_tracks(
         .await?;
 
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
-    let tracks = hydrate::tracks_with_album(&state.db, &ids).await?;
-    let items = ids.iter().filter_map(|id| tracks.get(id).cloned()).collect();
+    let mut tracks = hydrate::tracks_with_album(&state.db, &ids).await?;
+    let items = ids.iter().filter_map(|id| tracks.remove(id)).collect();
     Ok(ok(Page::new(items, total, pagination.page, pagination.page_size)))
 }
 

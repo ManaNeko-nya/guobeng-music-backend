@@ -1,17 +1,19 @@
 //! 运行时可编辑的业务开关（config.json）。
 //!
-//! 每次请求按文件 mtime 判断是否需要重读，改完立即生效，无需重启。
+//! 启动后台任务按文件 mtime 轮询，变化后重新读取；请求路径只读内存缓存，不做文件 IO。
 
 use std::{
     fs,
     path::PathBuf,
-    sync::RwLock,
-    time::SystemTime,
+    sync::{Arc, RwLock},
+    time::{Duration, SystemTime},
 };
 
 use serde_json::Value;
 
 use crate::settings::read_config_object;
+
+const REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Flags {
@@ -40,34 +42,69 @@ pub struct RuntimeConfig {
 struct Cache {
     mtime: Option<SystemTime>,
     flags: Flags,
+    saw_error: bool,
 }
 
 impl RuntimeConfig {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, cache: RwLock::new(Cache::default()) }
+        let mut cache = Cache::default();
+        match fs::metadata(&path).and_then(|meta| meta.modified()) {
+            Ok(mtime) => {
+                cache.mtime = Some(mtime);
+                cache.flags = parse_flags(&read_config_object(&path));
+            }
+            Err(err) => {
+                tracing::error!("配置文件状态读取失败 {}：{err}", path.display());
+                cache.saw_error = true;
+            }
+        }
+        Self { path, cache: RwLock::new(cache) }
     }
 
+    /// 请求热路径只读内存，无任何文件系统调用。
     pub fn get(&self) -> Flags {
-        let mtime = match fs::metadata(&self.path).and_then(|meta| meta.modified()) {
-            Ok(value) => Some(value),
+        self.cache.read().map(|cache| cache.flags).unwrap_or_default()
+    }
+
+    /// 启动后台轮询任务；调用方需持有 Arc 以让任务持续运行。
+    pub fn start_watch(self: &Arc<Self>) {
+        let runtime = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(REFRESH_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                runtime.refresh().await;
+            }
+        });
+    }
+
+    async fn refresh(&self) {
+        let mtime = match tokio::fs::metadata(&self.path).await.and_then(|meta| meta.modified()) {
+            Ok(mtime) => mtime,
             Err(err) => {
-                tracing::error!("配置文件状态读取失败 {}：{err}", self.path.display());
-                return self.cache.read().map(|cache| cache.flags).unwrap_or_default();
+                let Ok(mut cache) = self.cache.write() else { return };
+                if !cache.saw_error {
+                    cache.saw_error = true;
+                    tracing::error!("配置文件状态读取失败 {}：{err}", self.path.display());
+                }
+                return;
             }
         };
-
         if let Ok(cache) = self.cache.read() {
-            if cache.mtime.is_some() && cache.mtime == mtime {
-                return cache.flags;
+            if cache.mtime == Some(mtime) && !cache.saw_error {
+                return;
             }
         }
-
-        let flags = parse_flags(&read_config_object(&self.path));
+        let path = self.path.clone();
+        let flags = tokio::task::spawn_blocking(move || parse_flags(&read_config_object(&path)))
+            .await
+            .unwrap_or_default();
         if let Ok(mut cache) = self.cache.write() {
-            cache.mtime = mtime;
+            cache.mtime = Some(mtime);
             cache.flags = flags;
+            cache.saw_error = false;
         }
-        flags
     }
 }
 

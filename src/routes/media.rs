@@ -71,12 +71,13 @@ async fn serve(
     let Some(path) = join_relative(&state.settings.media_dir, &relative) else {
         return AppError::not_found("文件不存在").into_response();
     };
-    if !path.is_file() {
-        return AppError::not_found("文件不存在").into_response();
-    }
-    let length = match tokio::fs::metadata(&path).await {
-        Ok(meta) => meta.len(),
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
         Err(_) => return AppError::not_found("文件不存在").into_response(),
+    };
+    let length = match file.metadata().await {
+        Ok(meta) if meta.is_file() => meta.len(),
+        _ => return AppError::not_found("文件不存在").into_response(),
     };
     let content_type = mime_guess::from_path(&path)
         .first_or_octet_stream()
@@ -125,10 +126,6 @@ async fn serve(
         });
     }
 
-    let mut file = match tokio::fs::File::open(&path).await {
-        Ok(file) => file,
-        Err(_) => return AppError::not_found("文件不存在").into_response(),
-    };
     if status == StatusCode::PARTIAL_CONTENT
         && file.seek(std::io::SeekFrom::Start(start)).await.is_err()
     {
@@ -136,6 +133,6 @@ async fn serve(
     }
     let reader = file.take(size);
     builder
-        .body(Body::from_stream(ReaderStream::new(reader)))
+        .body(Body::from_stream(ReaderStream::with_capacity(reader, 64 * 1024)))
         .unwrap_or_else(|_| AppError::internal("响应构造失败").into_response())
 }

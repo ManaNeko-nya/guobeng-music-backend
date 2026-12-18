@@ -171,8 +171,8 @@ async fn query_albums_relaxed(
         .take(pagination.page_size.max(0) as usize)
         .map(|(_, id)| *id)
         .collect();
-    let albums = hydrate::albums_brief(&state.db, &ids).await?;
-    let items = ids.iter().filter_map(|id| albums.get(id).cloned()).collect();
+    let mut albums = hydrate::albums_brief(&state.db, &ids).await?;
+    let items = ids.iter().filter_map(|id| albums.remove(id)).collect();
     Ok(Page::new(items, total, pagination.page, pagination.page_size))
 }
 
@@ -220,8 +220,8 @@ pub(crate) async fn query_albums(
         .await?;
 
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
-    let albums = hydrate::albums_brief(&state.db, &ids).await?;
-    let items = ids.iter().filter_map(|id| albums.get(id).cloned()).collect();
+    let mut albums = hydrate::albums_brief(&state.db, &ids).await?;
+    let items = ids.iter().filter_map(|id| albums.remove(id)).collect();
     Ok(Page::new(items, total, pagination.page, pagination.page_size))
 }
 
@@ -260,8 +260,8 @@ async fn my_albums(
     .await?;
 
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
-    let albums = hydrate::albums_brief(&state.db, &ids).await?;
-    let items = ids.iter().filter_map(|id| albums.get(id).cloned()).collect();
+    let mut albums = hydrate::albums_brief(&state.db, &ids).await?;
+    let items = ids.iter().filter_map(|id| albums.remove(id)).collect();
     Ok(ok(Page::new(items, total, pagination.page, pagination.page_size)))
 }
 
@@ -315,20 +315,19 @@ async fn recommendations(
     }
     ids.truncate(take);
 
-    let albums = hydrate::albums_brief(&state.db, &ids).await?;
-    Ok(ok(ids.iter().filter_map(|id| albums.get(id).cloned()).collect()))
+    let mut albums = hydrate::albums_brief(&state.db, &ids).await?;
+    Ok(ok(ids.iter().filter_map(|id| albums.remove(id)).collect()))
 }
 
 async fn album_detail(state: &AppState, album: &AlbumRow) -> ApiResult<AlbumDetail> {
-    let brief = hydrate::albums_brief(&state.db, &[album.id])
-        .await?
-        .get(&album.id)
-        .cloned()
+    let mut albums = hydrate::albums_brief(&state.db, &[album.id]).await?;
+    let brief = albums
+        .remove(&album.id)
         .ok_or_else(|| AppError::not_found("专辑不存在"))?;
     let rows = list_tracks(&state.db, album.id).await?;
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
-    let tracks_map = hydrate::tracks_out(&state.db, &ids).await?;
-    let tracks = ids.iter().filter_map(|id| tracks_map.get(id).cloned()).collect();
+    let mut tracks_map = hydrate::tracks_out(&state.db, &ids).await?;
+    let tracks = ids.iter().filter_map(|id| tracks_map.remove(id)).collect();
 
     Ok(AlbumDetail {
         base: brief,
@@ -356,9 +355,6 @@ async fn get_album(
             .execute(&state.db)
             .await?;
     }
-    let album = crate::repo::fetch_album(&state.db, album.id)
-        .await?
-        .ok_or_else(|| AppError::not_found("专辑不存在"))?;
     Ok(ok(album_detail(&state, &album).await?))
 }
 

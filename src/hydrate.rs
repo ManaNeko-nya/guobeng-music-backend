@@ -113,11 +113,10 @@ pub async fn albums_brief(
     let artists = artists_brief(db, &artist_ids).await?;
 
     for album in &albums {
-        let ordered = album_artists.get(&album.id).cloned().unwrap_or_default();
-        let mut list: Vec<ArtistBrief> = ordered
-            .iter()
-            .filter_map(|id| artists.get(id).cloned())
-            .collect();
+        let mut list: Vec<ArtistBrief> = album_artists
+            .get(&album.id)
+            .map(|ids| ids.iter().filter_map(|id| artists.get(id).cloned()).collect())
+            .unwrap_or_default();
         if list.is_empty() {
             if let Some(main) = artists.get(&album.artist_id) {
                 list.push(main.clone());
@@ -246,18 +245,18 @@ pub async fn tracks_with_album(
         query = query.bind(id);
     }
     let rows = query.fetch_all(db).await?;
-    let outs = build_tracks(db, &rows).await?;
+    let mut outs = build_tracks(db, &rows).await?;
     let album_ids: Vec<i64> = rows.iter().map(|row| row.album_id).collect();
-    let albums = albums_brief(db, &album_ids).await?;
+    let mut albums = albums_brief(db, &album_ids).await?;
 
-    let mut map = HashMap::new();
+    let mut map = HashMap::with_capacity(rows.len());
     for row in &rows {
-        if let Some(base) = outs.get(&row.id) {
+        if let Some(base) = outs.remove(&row.id) {
             map.insert(
                 row.id,
                 TrackWithAlbum {
-                    base: base.clone(),
-                    album: albums.get(&row.album_id).cloned(),
+                    base,
+                    album: albums.remove(&row.album_id),
                 },
             );
         }

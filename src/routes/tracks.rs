@@ -82,8 +82,8 @@ async fn list_album_tracks(
     let album = visible_album(&state.db, album_id, user.as_ref()).await?;
     let rows = list_tracks(&state.db, album.id).await?;
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
-    let map = hydrate::tracks_out(&state.db, &ids).await?;
-    let items = ids.iter().filter_map(|id| map.get(id).cloned()).collect();
+    let mut map = hydrate::tracks_out(&state.db, &ids).await?;
+    let items = ids.iter().filter_map(|id| map.remove(id)).collect();
     Ok(ok(items))
 }
 
@@ -482,8 +482,8 @@ async fn reorder_album_tracks(
 
     let rows = list_tracks(&state.db, album.id).await?;
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
-    let map = hydrate::tracks_out(&state.db, &ids).await?;
-    Ok(ok(ids.iter().filter_map(|id| map.get(id).cloned()).collect()))
+    let mut map = hydrate::tracks_out(&state.db, &ids).await?;
+    Ok(ok(ids.iter().filter_map(|id| map.remove(id)).collect()))
 }
 
 // ---------------------------- 单首歌曲 ----------------------------
@@ -608,8 +608,8 @@ async fn query_tracks_relaxed(
         .take(pagination.page_size.max(0) as usize)
         .map(|(_, id)| *id)
         .collect();
-    let map = hydrate::tracks_with_album(&state.db, &ids).await?;
-    let items = ids.iter().filter_map(|id| map.get(id).cloned()).collect();
+    let mut map = hydrate::tracks_with_album(&state.db, &ids).await?;
+    let items = ids.iter().filter_map(|id| map.remove(id)).collect();
     Ok(Page::new(items, total, pagination.page, pagination.page_size))
 }
 
@@ -679,8 +679,8 @@ pub(crate) async fn query_tracks(
         .await?;
 
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
-    let map = hydrate::tracks_with_album(&state.db, &ids).await?;
-    let items = ids.iter().filter_map(|id| map.get(id).cloned()).collect();
+    let mut map = hydrate::tracks_with_album(&state.db, &ids).await?;
+    let items = ids.iter().filter_map(|id| map.remove(id)).collect();
     Ok(Page::new(items, total, pagination.page, pagination.page_size))
 }
 

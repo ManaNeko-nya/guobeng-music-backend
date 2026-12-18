@@ -448,9 +448,11 @@ async fn docs_page() -> impl IntoResponse {
 
 async fn serve(pool: SqlitePool, settings: Settings) -> Result<(), String> {
     let settings = Arc::new(settings);
+    let runtime = Arc::new(RuntimeConfig::new(settings.config_path()));
+    runtime.start_watch();
     let state = AppState {
         db: pool,
-        runtime: Arc::new(RuntimeConfig::new(settings.config_path())),
+        runtime,
         limiter: Arc::new(LoginRateLimiter::new(
             settings.login_max_attempts,
             settings.login_window_seconds,

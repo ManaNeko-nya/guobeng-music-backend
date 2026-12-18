@@ -57,10 +57,10 @@ async fn list_history(
     .await?;
 
     let ids: Vec<i64> = rows.iter().map(|row| row.track_id).collect();
-    let tracks = hydrate::tracks_with_album(&state.db, &ids).await?;
+    let mut tracks = hydrate::tracks_with_album(&state.db, &ids).await?;
     let items = rows
         .iter()
-        .map(|row| history_out(row, tracks.get(&row.track_id).cloned()))
+        .map(|row| history_out(row, tracks.remove(&row.track_id)))
         .collect();
     Ok(ok(Page::new(items, total, pagination.page, pagination.page_size)))
 }
@@ -89,8 +89,8 @@ async fn track_history(
     let Some(row) = find_history(&state, user.id, track_id).await? else {
         return Ok(ok(None));
     };
-    let tracks = hydrate::tracks_with_album(&state.db, &[row.track_id]).await?;
-    Ok(ok(Some(history_out(&row, tracks.get(&row.track_id).cloned()))))
+    let mut tracks = hydrate::tracks_with_album(&state.db, &[row.track_id]).await?;
+    Ok(ok(Some(history_out(&row, tracks.remove(&row.track_id)))))
 }
 
 async fn last_album_history(
@@ -110,8 +110,8 @@ async fn last_album_history(
     .fetch_optional(&state.db)
     .await?;
     let Some(row) = row else { return Ok(ok(None)) };
-    let tracks = hydrate::tracks_with_album(&state.db, &[row.track_id]).await?;
-    Ok(ok(Some(history_out(&row, tracks.get(&row.track_id).cloned()))))
+    let mut tracks = hydrate::tracks_with_album(&state.db, &[row.track_id]).await?;
+    Ok(ok(Some(history_out(&row, tracks.remove(&row.track_id)))))
 }
 
 async fn upsert_history(
@@ -188,8 +188,8 @@ async fn upsert_history(
     .bind(history_id)
     .fetch_one(&state.db)
     .await?;
-    let tracks = hydrate::tracks_with_album(&state.db, &[row.track_id]).await?;
-    Ok(ok(history_out(&row, tracks.get(&row.track_id).cloned())))
+    let mut tracks = hydrate::tracks_with_album(&state.db, &[row.track_id]).await?;
+    Ok(ok(history_out(&row, tracks.remove(&row.track_id))))
 }
 
 async fn delete_history(
