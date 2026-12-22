@@ -94,10 +94,6 @@ fn signature_ok(suffix: &str, head: &[u8]) -> bool {
     }
 }
 
-pub fn is_audio_kind(kind: &str) -> bool {
-    kind == KIND_AUDIO
-}
-
 /// 流式保存上传文件：边写边限长、边算 MD5，失败时清理半成品。
 pub async fn save_field(
     field: &mut Field<'_>,

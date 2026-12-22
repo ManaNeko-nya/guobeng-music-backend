@@ -5,21 +5,70 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use serde::Deserialize;
 
-use crate::dto::{UserPrivate, UserPublic};
+use crate::dto::{Page, UserAdminOut, UserPrivate, UserPublic};
 use crate::error::{ok, ApiResult, AppError};
-use crate::extract::{ApiJson, ApiPath, CurrentUser};
+use crate::extract::{ApiJson, ApiPath, ApiQuery, ClientInfo, CurrentUser, Pagination};
 use crate::media::delete_media_file;
-use crate::payload::{validate_media_url, PasswordChangeRequest, ProfileUpdateRequest};
-use crate::security::{hash_password, validate_password_strength, verify_password};
+use crate::models::UserRow;
+use crate::payload::{
+    validate_media_url, PasswordChangeRequest, ProfileUpdateRequest, UserRoleUpdate,
+};
+use crate::security::{
+    hash_password_guarded, validate_password_strength, verify_password_guarded,
+};
+use crate::services::{like_pattern, require_root};
+use crate::sqlutil::{bind_all, Param};
 use crate::state::AppState;
 use crate::timeutil::{now_text, opt_iso};
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/users", get(list_users))
         .route("/users/me", get(read_me).patch(update_me))
         .route("/users/me/password", post(change_password))
-        .route("/users/{user_id}", get(read_user))
+        .route(
+            "/users/{user_id}",
+            get(read_user).patch(update_user_role).delete(delete_user),
+        )
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UserListQuery {
+    #[serde(default)]
+    q: String,
+}
+
+async fn list_users(
+    State(state): State<AppState>,
+    CurrentUser(actor): CurrentUser,
+    pagination: Pagination,
+    ApiQuery(query): ApiQuery<UserListQuery>,
+) -> ApiResult<crate::error::ApiOk<Page<UserAdminOut>>> {
+    require_root(&actor)?;
+    let keyword = query.q.trim();
+    let (filter, mut params) = if keyword.is_empty() {
+        (String::new(), Vec::new())
+    } else {
+        let pattern = like_pattern(keyword);
+        (
+            "WHERE username LIKE ? ESCAPE '\\' OR nickname LIKE ? ESCAPE '\\'".to_string(),
+            vec![Param::Text(pattern.clone()), Param::Text(pattern)],
+        )
+    };
+    let count_sql = format!("SELECT COUNT(*) FROM users {filter}");
+    let total = bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &params)
+        .fetch_one(&state.db)
+        .await?;
+    let sql = format!("SELECT * FROM users {filter} ORDER BY id ASC LIMIT ? OFFSET ?");
+    params.push(Param::Int(pagination.page_size));
+    params.push(Param::Int(pagination.offset()));
+    let rows = bind_all(sqlx::query_as::<_, UserRow>(&sql), &params)
+        .fetch_all(&state.db)
+        .await?;
+    let items = rows.iter().map(UserAdminOut::from).collect();
+    Ok(ok(Page::new(items, total, pagination.page, pagination.page_size)))
 }
 
 async fn read_me(CurrentUser(user): CurrentUser) -> ApiResult<crate::error::ApiOk<UserPrivate>> {
@@ -87,16 +136,27 @@ async fn update_me(
 async fn change_password(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
+    client: ClientInfo,
     ApiJson(payload): ApiJson<PasswordChangeRequest>,
 ) -> ApiResult<crate::error::ApiOk<serde_json::Value>> {
+    let key = format!("password|{}|{}", user.id, client.ip);
+    let locked = state.limiter.locked_seconds(&key);
+    if locked > 0 {
+        return Err(
+            AppError::rate_limited(format!("原密码错误次数过多，请 {locked} 秒后重试"))
+                .with_retry_after(locked as u64),
+        );
+    }
     payload.validate()?;
 
-    let stored = user.password_hash.clone();
-    let old = payload.old_password.clone();
-    let matched = tokio::task::spawn_blocking(move || verify_password(&old, &stored))
-        .await
-        .unwrap_or(false);
+    let matched = verify_password_guarded(
+        &state,
+        payload.old_password.clone(),
+        user.password_hash.clone(),
+    )
+    .await?;
     if !matched {
+        state.limiter.register_failure(&key);
         return Err(AppError::unauthorized("原密码不正确"));
     }
     if let Err(message) =
@@ -108,10 +168,7 @@ async fn change_password(
         return Err(AppError::bad_request("新密码不能与旧密码相同"));
     }
 
-    let password = payload.new_password.clone();
-    let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
-        .await
-        .map_err(|_| AppError::internal("密码处理失败"))?;
+    let password_hash = hash_password_guarded(&state, payload.new_password.clone()).await?;
     let now = now_text();
 
     let mut tx = crate::sqlutil::begin_write(&state.db).await?;
@@ -127,6 +184,7 @@ async fn change_password(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    state.limiter.register_success(&key);
 
     tracing::info!("用户修改密码成功 user={}，刷新令牌已全部吊销", user.uuid);
     Ok(ok(serde_json::json!({ "changed": true })))
@@ -142,4 +200,69 @@ async fn read_user(
         .await?
         .ok_or_else(|| AppError::not_found("用户不存在"))?;
     Ok(ok(UserPublic::from(&user)))
+}
+
+async fn update_user_role(
+    State(state): State<AppState>,
+    ApiPath(user_id): ApiPath<String>,
+    CurrentUser(actor): CurrentUser,
+    ApiJson(payload): ApiJson<UserRoleUpdate>,
+) -> ApiResult<crate::error::ApiOk<UserAdminOut>> {
+    require_root(&actor)?;
+    let role = payload.role.trim();
+    if role != "user" && role != "admin" {
+        return Err(AppError::validation("body.role", "只能是 user 或 admin"));
+    }
+    let target = sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE uuid = ?")
+        .bind(&user_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| AppError::not_found("用户不存在"))?;
+    if target.is_root() {
+        return Err(AppError::forbidden("不能修改 root 账户的角色"));
+    }
+    sqlx::query("UPDATE users SET role = ?, updated_at = ? WHERE id = ?")
+        .bind(role)
+        .bind(now_text())
+        .bind(target.id)
+        .execute(&state.db)
+        .await?;
+    let mut updated = target;
+    updated.role = role.to_string();
+    tracing::info!(
+        "修改用户角色 target={} role={} by={}",
+        updated.uuid,
+        role,
+        actor.uuid
+    );
+    Ok(ok(UserAdminOut::from(&updated)))
+}
+
+async fn delete_user(
+    State(state): State<AppState>,
+    ApiPath(user_id): ApiPath<String>,
+    CurrentUser(actor): CurrentUser,
+) -> ApiResult<crate::error::ApiOk<serde_json::Value>> {
+    require_root(&actor)?;
+    let target = sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE uuid = ?")
+        .bind(&user_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| AppError::not_found("用户不存在"))?;
+    if target.is_root() {
+        return Err(AppError::forbidden("不能删除 root 账户"));
+    }
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
+    sqlx::query("DELETE FROM users WHERE id = ?")
+        .bind(target.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    tracing::info!(
+        "删除用户 uuid={} username={} by={}",
+        target.uuid,
+        target.username,
+        actor.uuid
+    );
+    Ok(ok(serde_json::json!({ "deleted": target.uuid })))
 }

@@ -3,20 +3,68 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，
 版本号使用 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [2.13.0] - 2026-12-22
+
+### Changed
+
+- 权限模型简化：普通用户不再创建或编辑任何内容（艺人、专辑、歌曲、歌词、换源、清空评论），
+  只保留自身账户数据——个人歌单与收藏、歌单内歌曲顺序与增删、播放历史、评论、头像、昵称、密码。
+- 所有内容管理统一归 `admin` 与 `root`：上传、添加、编辑、删除艺人/专辑/歌曲/歌词，
+  更换音源，强制下架，清空评论。`root` 仍可越过运行时配置并管理账户。
+- 艺人、专辑、歌曲之间不再有所有者关系：移除艺人/专辑的 `owner_id` 字段与所有 `mine` 接口
+  （`GET /artists/mine`、`GET /albums/mine`）。`is_public` 仅表示是否对普通用户公开。
+- 可见性统一为「公开，或查看者是管理员」：私有专辑及其歌曲对普通用户与游客一律表现为 404；
+  `GET /albums`、`GET /tracks`、搜索对管理员返回包含私有内容在内的全部结果。
+- `POST /files/upload` 普通用户仅可上传 `kind=avatar`；`cover` 与 `audio` 仅管理员。
+
+### Removed
+
+- 移除 `allow_user_audio_upload` 配置项；移除 `--admin-only-create`、`MUSIC_SERVER_ADMIN_ONLY_CREATE`
+  及对应配置。旧 `config.json` 中残留的这两个键在启动时自动清理。
+- 移除 `allow_user_audio_upload` 与 `admin_only_create` 相关的返回字段与环境变量说明。
+
+## [2.12.0] - 2026-12-22
 
 ### Added
 
+- 新增 root 专用账户管理接口：
+  - `GET /api/v1/users`：分页列出账户，`q` 按用户名/昵称模糊查询；
+  - `PATCH /api/v1/users/{uuid}`：设置角色为 `admin` 或 `user`；
+  - `DELETE /api/v1/users/{uuid}`：物理删除账户（收藏/历史/令牌随之删除，创建的内容保留但归属置空）。
+- root 携带令牌调用 `POST /api/v1/auth/register` 时无视 `allow_registration=false`，可继续注册账户。
 - 新增 `allow_guest` 运行时开关（默认 `true`，热加载）。设为 `false` 后，除登录/注册/刷新外
   的所有请求（含 `/media/*`、`/health`、`/docs`）都要求有效 access token，否则返回 401。
 - 新增短期签名媒体链接：`POST /api/v1/tracks/{id}/audio-link`（有效期=时长+5 分钟）与
   `POST /api/v1/media/link`（图片 10 分钟）返回带 `exp`/`sig` 的 `/media/*` 链接；
   `allow_guest=false` 时媒体只认签名链接，长期 access token 不再出现在 URL 中。
+- `POST /api/v1/tracks/{id}/audio-link` 校验歌曲及所属专辑可见性：私有专辑中的歌曲对无权限者
+  返回 404，不再泄露音频地址或外链。
 
 ### Changed
 
+- 角色权限收紧：仅 root 可越过运行时配置（`allow_registration`、`allow_guest`）；
+  admin 与普通用户一样受配置限制，admin 只负责内容管理，不可访问账户管理接口、不可删除用户。
+- 其余内容管理能力保持不变：admin 仍可管理任意艺人/专辑/歌曲（含私有内容）、
+  强制下架、删除内容与更换音源。
+- 艺人作为公共目录：创建专辑不再要求调用者是主艺人的所有者；专辑的主艺人、合作艺人以及歌曲的
+  参与艺人可以选择任意已存在的艺人，不再有归属限制。艺人名仍全局唯一（重名 409）。
+  （2.13.0 起内容创建与编辑仅限管理员，此条仅作历史记录。）
+- 删除保护：`DELETE /artists/{id}` 在仍有专辑以其为主艺人时返回 409，需先把这些专辑改挂其他主艺人；
+  仅合作关联会被解除，不再级联删除专辑与歌曲。`DELETE /albums/{id}` 在专辑下仍有歌曲时返回 409，
+  需先删除歌曲；无歌曲时才删除专辑及其标签、关联与封面。
 - CORS 默认不再放行所有 Origin：未设置 `MUSIC_SERVER_CORS_ORIGINS` 时不返回
   `Access-Control-Allow-Origin`，浏览器跨域调用被拒绝；需要网页调用时显式配置白名单。
+
+### Security
+
+- 媒体资源按可见性授权：`/media/*` 在 `allow_guest=true` 时仍校验资源可见性，`/media/link`
+  只能为当前用户可见的路径签发链接；`allow_guest=false` 时移除“有效 Bearer 直接访问 `/media/*`”，
+  只接受短期签名链接。
+- 登录限流锁定期间直接返回 429，不再校验密码或签发令牌；新增按 IP 的登录失败限流、
+  注册按 IP 限流、修改密码原密码校验限流；PBKDF2 计算全局最多 2 个并发，超出返回 503。
+- 上传表单文本字段限制 64 KB，超限返回 400 并清理本次已落盘的音频文件。
+- 私有内容 404 统一：隐藏专辑内歌曲与不存在歌曲返回同一文案；修改/删除他人私有专辑返回 404；
+  删除隐藏歌曲下的评论返回“评论不存在”。
 
 ## [2.11.0] - 2026-12-16
 

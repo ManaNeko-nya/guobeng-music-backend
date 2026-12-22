@@ -2,7 +2,7 @@
 
 use axum::{
     body::Body,
-    extract::State,
+    extract::{OriginalUri, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
@@ -11,8 +11,9 @@ use axum::{
 use tokio_util::io::ReaderStream;
 
 use crate::error::AppError;
-use crate::extract::ApiPath;
-use crate::media::join_relative;
+use crate::extract::{ApiPath, OptionalUser};
+use crate::media::{join_relative, verify_media_query};
+use crate::services::visible_media_path;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -65,9 +66,19 @@ fn parse_range(raw: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
 async fn serve(
     State(state): State<AppState>,
     ApiPath(relative): ApiPath<String>,
+    OriginalUri(uri): OriginalUri,
+    OptionalUser(user): OptionalUser,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
+    let signed = verify_media_query(uri.path(), uri.query(), &state.settings.secret_key).is_ok();
+    if !signed {
+        match visible_media_path(&state.db, uri.path(), user.as_ref()).await {
+            Ok(true) => {}
+            Ok(false) => return AppError::not_found("文件不存在").into_response(),
+            Err(err) => return err.into_response(),
+        }
+    }
     let Some(path) = join_relative(&state.settings.media_dir, &relative) else {
         return AppError::not_found("文件不存在").into_response();
     };

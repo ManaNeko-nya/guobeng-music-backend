@@ -11,16 +11,6 @@ use crate::repo::{ALBUM_SELECT, ARTIST_SELECT, TRACK_SELECT};
 use crate::sqlutil::placeholders;
 use crate::timeutil::to_iso;
 
-pub async fn owner_uuid(db: &SqlitePool, owner_id: Option<i64>) -> Option<String> {
-    let id = owner_id?;
-    sqlx::query_scalar::<_, String>("SELECT uuid FROM users WHERE id = ?")
-        .bind(id)
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten()
-}
-
 pub async fn artists_brief(
     db: &SqlitePool,
     ids: &[i64],

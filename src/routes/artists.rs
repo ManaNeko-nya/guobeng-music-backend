@@ -15,7 +15,7 @@ use crate::media::delete_media_file;
 use crate::models::ArtistRow;
 use crate::payload::{validate_media_url, ArtistCreate, ArtistUpdate};
 use crate::repo::{ARTIST_SELECT, ALBUM_SELECT, TRACK_SELECT};
-use crate::services::{artist_or_404, require_owner_or_admin, visible_album_clause};
+use crate::services::{artist_or_404, require_admin, visible_album_clause};
 use crate::sqlutil::{bind_all, Param};
 use crate::state::AppState;
 use crate::timeutil::now_text;
@@ -23,7 +23,6 @@ use crate::timeutil::now_text;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/artists", get(list_artists).post(create_artist))
-        .route("/artists/mine", get(my_artists))
         .route("/artists/{artist_id}", get(get_artist).patch(update_artist).delete(delete_artist))
         .route("/artists/{artist_id}/tracks", get(artist_tracks))
 }
@@ -158,31 +157,6 @@ async fn list_artists(
     Ok(ok(query_artists(&state, pagination, query).await?))
 }
 
-async fn my_artists(
-    State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
-    pagination: Pagination,
-) -> ApiResult<crate::error::ApiOk<Page<ArtistBrief>>> {
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artists WHERE owner_id = ?")
-        .bind(user.id)
-        .fetch_one(&state.db)
-        .await?;
-    let rows = sqlx::query_as::<_, ArtistRow>(&format!(
-        "{ARTIST_SELECT} WHERE ar.owner_id = ? ORDER BY ar.created_at DESC, ar.id DESC LIMIT ? OFFSET ?"
-    ))
-    .bind(user.id)
-    .bind(pagination.page_size)
-    .bind(pagination.offset())
-    .fetch_all(&state.db)
-    .await?;
-    Ok(ok(Page::new(
-        briefs(&rows),
-        total,
-        pagination.page,
-        pagination.page_size,
-    )))
-}
-
 async fn artist_albums(
     state: &AppState,
     artist_id: i64,
@@ -215,7 +189,6 @@ async fn get_artist(
     let albums = artist_albums(&state, artist.id, user.as_ref()).await?;
     Ok(ok(ArtistDetail {
         base: ArtistBrief::from(&artist),
-        owner_id: hydrate::owner_uuid(&state.db, artist.owner_id).await,
         albums,
     }))
 }
@@ -277,7 +250,7 @@ async fn create_artist(
     CurrentUser(user): CurrentUser,
     ApiJson(payload): ApiJson<ArtistCreate>,
 ) -> ApiResult<crate::error::ApiOk<ArtistDetail>> {
-    crate::extract::require_admin_only_create(&state, &user, "艺人")?;
+    require_admin(&user)?;
 
     let name = payload.name.trim().to_string();
     if name.is_empty() {
@@ -306,23 +279,21 @@ async fn create_artist(
     let now = now_text();
 
     let artist_id: i64 = sqlx::query_scalar(
-        "INSERT INTO artists (name, cover_url, bio, owner_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+        "INSERT INTO artists (name, cover_url, bio, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(&name)
     .bind(&cover)
     .bind(&bio)
-    .bind(user.id)
     .bind(&now)
     .bind(&now)
     .fetch_one(&state.db)
     .await?;
 
     let artist = artist_or_404(&state.db, artist_id).await?;
-    tracing::info!("创建艺人 id={} name={} owner={}", artist.id, artist.name, user.uuid);
+    tracing::info!("创建艺人 id={} name={} by={}", artist.id, artist.name, user.uuid);
     Ok(ok(ArtistDetail {
         base: ArtistBrief::from(&artist),
-        owner_id: Some(user.uuid.clone()),
         albums: Vec::new(),
     }))
 }
@@ -333,8 +304,8 @@ async fn update_artist(
     CurrentUser(user): CurrentUser,
     ApiJson(payload): ApiJson<ArtistUpdate>,
 ) -> ApiResult<crate::error::ApiOk<ArtistDetail>> {
+    require_admin(&user)?;
     let artist = artist_or_404(&state.db, artist_id).await?;
-    require_owner_or_admin(&user, artist.owner_id)?;
     let old_cover = artist.cover_url.clone();
     let mut cover_changed = false;
 
@@ -396,7 +367,6 @@ async fn update_artist(
     let albums = artist_albums(&state, artist.id, Some(&user)).await?;
     Ok(ok(ArtistDetail {
         base: ArtistBrief::from(&artist),
-        owner_id: hydrate::owner_uuid(&state.db, artist.owner_id).await,
         albums,
     }))
 }
@@ -406,34 +376,26 @@ async fn delete_artist(
     ApiPath(artist_id): ApiPath<i64>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<crate::error::ApiOk<serde_json::Value>> {
+    require_admin(&user)?;
     let artist = artist_or_404(&state.db, artist_id).await?;
-    require_owner_or_admin(&user, artist.owner_id)?;
 
-    let mut media: Vec<String> = artist.cover_url.clone().into_iter().collect();
-    let album_rows = sqlx::query_as::<_, crate::models::AlbumRow>(&format!(
-        "{ALBUM_SELECT} WHERE al.artist_id = ?"
-    ))
-    .bind(artist.id)
-    .fetch_all(&state.db)
-    .await?;
-    for album in &album_rows {
-        if let Some(cover) = &album.cover_url {
-            media.push(cover.clone());
-        }
-        let audios: Vec<Option<String>> =
-            sqlx::query_scalar("SELECT audio_url FROM tracks WHERE album_id = ?")
-                .bind(album.id)
-                .fetch_all(&state.db)
-                .await?;
-        media.extend(audios.into_iter().flatten());
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
+    let album_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM albums WHERE artist_id = ?")
+        .bind(artist.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if album_count > 0 {
+        return Err(AppError::conflict(format!(
+            "仍有 {album_count} 张专辑以该艺人为主艺人，请先更改专辑主艺人后再删除"
+        )));
     }
-
     sqlx::query("DELETE FROM artists WHERE id = ?")
         .bind(artist.id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
-    for url in &media {
-        delete_media_file(&state.settings, &state.db, Some(url), &user, false).await;
+    tx.commit().await?;
+    if let Some(cover) = artist.cover_url.as_ref() {
+        delete_media_file(&state.settings, &state.db, Some(cover), &user, false).await;
     }
     tracing::info!("删除艺人 id={} by={}", artist_id, user.uuid);
     Ok(ok(serde_json::json!({ "deleted": artist_id })))

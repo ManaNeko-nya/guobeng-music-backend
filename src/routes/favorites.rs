@@ -47,7 +47,7 @@ async fn list_favorite_lists(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<crate::error::ApiOk<Vec<FavoriteListOut>>> {
-    let (uid, admin) = crate::services::viewer_params(Some(&user));
+    let admin = crate::services::admin_flag(Some(&user));
     let rows = sqlx::query_as::<
         _,
         (i64, String, i64, Option<String>, String, String),
@@ -59,14 +59,14 @@ async fn list_favorite_lists(
                  JOIN tracks t ON t.id = f.track_id
                  JOIN albums al ON al.id = t.album_id
                  WHERE fi.list_id = fl.id AND f.user_id = ?
-                   AND (al.is_public = 1 OR al.owner_id = ? OR ? = 1)),
+                   AND (al.is_public = 1 OR ? = 1)),
                 (SELECT al.cover_url
                  FROM favorite_items fi
                  JOIN favorites f ON f.id = fi.favorite_id
                  JOIN tracks t ON t.id = f.track_id
                  JOIN albums al ON al.id = t.album_id
                  WHERE fi.list_id = fl.id AND f.user_id = ?
-                   AND (al.is_public = 1 OR al.owner_id = ? OR ? = 1)
+                   AND (al.is_public = 1 OR ? = 1)
                  ORDER BY fi.position, fi.id LIMIT 1),
                 fl.created_at, fl.updated_at
          FROM favorite_lists fl
@@ -74,10 +74,8 @@ async fn list_favorite_lists(
          ORDER BY fl.position, fl.id",
     )
     .bind(user.id)
-    .bind(uid)
     .bind(admin)
     .bind(user.id)
-    .bind(uid)
     .bind(admin)
     .bind(user.id)
     .fetch_all(&state.db)
@@ -307,16 +305,15 @@ async fn reorder_list_tracks(
         return Err(AppError::bad_request("歌曲顺序不能包含重复的歌曲"));
     }
 
-    let (uid, admin) = crate::services::viewer_params(Some(&user));
+    let admin = crate::services::admin_flag(Some(&user));
     let rows = sqlx::query_as::<_, (i64, i64)>(
         "SELECT fi.id, f.track_id
          FROM favorite_items fi JOIN favorites f ON f.id = fi.favorite_id
          WHERE fi.list_id = ? AND EXISTS (
              SELECT 1 FROM tracks vt JOIN albums va ON va.id = vt.album_id
-             WHERE vt.id = f.track_id AND (va.is_public = 1 OR va.owner_id = ? OR ? = 1))",
+             WHERE vt.id = f.track_id AND (va.is_public = 1 OR ? = 1))",
     )
     .bind(item.id)
-    .bind(uid)
     .bind(admin)
     .fetch_all(&state.db)
     .await?;
@@ -381,7 +378,7 @@ async fn list_favorites(
     pagination: Pagination,
     ApiQuery(query): ApiQuery<FavoriteQuery>,
 ) -> ApiResult<crate::error::ApiOk<Page<FavoriteOut>>> {
-    let (uid, admin) = crate::services::viewer_params(Some(&user));
+    let admin = crate::services::admin_flag(Some(&user));
     let (from_where, order) = match query.list_id {
         Some(list_id) => {
             get_list_or_404(&state, user.id, list_id).await?;
@@ -391,7 +388,7 @@ async fn list_favorites(
                  JOIN tracks t ON t.id = f.track_id
                  JOIN albums al ON al.id = t.album_id
                  WHERE fi.list_id = ? AND f.user_id = ?
-                   AND (al.is_public = 1 OR al.owner_id = ? OR ? = 1)"
+                   AND (al.is_public = 1 OR ? = 1)"
                     .to_string(),
                 "ORDER BY fi.position, fi.id",
             )
@@ -400,7 +397,7 @@ async fn list_favorites(
             "FROM favorites f
              JOIN tracks t ON t.id = f.track_id
              JOIN albums al ON al.id = t.album_id
-             WHERE f.user_id = ? AND (al.is_public = 1 OR al.owner_id = ? OR ? = 1)"
+             WHERE f.user_id = ? AND (al.is_public = 1 OR ? = 1)"
                 .to_string(),
             "ORDER BY COALESCE(f.collected_at, f.created_at) DESC, f.id DESC",
         ),
@@ -409,7 +406,7 @@ async fn list_favorites(
     if let Some(list_id) = query.list_id {
         params.push(list_id);
     }
-    params.extend([user.id, uid, admin]);
+    params.extend([user.id, admin]);
 
     let count_sql = format!("SELECT COUNT(*) {from_where}");
     let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql);
@@ -701,7 +698,7 @@ async fn check_batch(
         return Ok(ok(Vec::new()));
     }
 
-    let (uid, admin) = crate::services::viewer_params(Some(&user));
+    let admin = crate::services::admin_flag(Some(&user));
     let marks = crate::sqlutil::placeholders(ids.len());
     let sql = format!(
         "SELECT f.id, f.track_id, f.collected_at, f.created_at
@@ -709,13 +706,13 @@ async fn check_batch(
          JOIN tracks t ON t.id = f.track_id
          JOIN albums al ON al.id = t.album_id
          WHERE f.user_id = ? AND f.track_id IN ({marks})
-           AND (al.is_public = 1 OR al.owner_id = ? OR ? = 1)"
+           AND (al.is_public = 1 OR ? = 1)"
     );
     let mut db_query = sqlx::query_as::<_, FavoriteRow>(&sql).bind(user.id);
     for id in &ids {
         db_query = db_query.bind(id);
     }
-    let rows = db_query.bind(uid).bind(admin).fetch_all(&state.db).await?;
+    let rows = db_query.bind(admin).fetch_all(&state.db).await?;
 
     let favorite_ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
     let mut memberships: HashMap<i64, Vec<i64>> = HashMap::new();

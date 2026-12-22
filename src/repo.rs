@@ -5,14 +5,14 @@ use sqlx::sqlite::SqlitePool;
 use crate::models::{AlbumRow, ArtistRow, CommentRow, TrackRow};
 
 pub const ARTIST_SELECT: &str = "\
-SELECT ar.id, ar.name, ar.cover_url, ar.bio, ar.owner_id, ar.created_at, ar.updated_at,
+SELECT ar.id, ar.name, ar.cover_url, ar.bio, ar.created_at, ar.updated_at,
        (SELECT COUNT(DISTINCT aa.album_id) FROM album_artists aa WHERE aa.artist_id = ar.id) AS album_count,
        (SELECT COUNT(DISTINCT ta.track_id) FROM track_artists ta WHERE ta.artist_id = ar.id) AS track_count
 FROM artists ar";
 
 pub const ALBUM_SELECT: &str = "\
 SELECT al.id, al.artist_id, al.title, al.cover_url, al.description, al.album_type,
-       al.release_year, al.release_date, al.score, al.owner_id, al.view_count, al.is_public,
+       al.release_year, al.release_date, al.score, al.view_count, al.is_public,
        al.created_at, al.updated_at,
        (SELECT COUNT(*) FROM tracks t WHERE t.album_id = al.id) AS track_count
 FROM albums al";

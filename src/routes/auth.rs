@@ -9,12 +9,12 @@ use uuid::Uuid;
 
 use crate::dto::{LoginResponse, TokenPair, UserPublic};
 use crate::error::{ok, ApiResult, AppError};
-use crate::extract::{ApiJson, ClientInfo, CurrentUser, MaybeJson};
+use crate::extract::{ApiJson, ClientInfo, CurrentUser, MaybeJson, OptionalUser};
 use crate::models::UserRow;
 use crate::payload::{LoginRequest, LogoutRequest, RefreshRequest, RegisterRequest};
 use crate::security::{
-    create_access_token, dummy_password_hash, generate_refresh_token, hash_password,
-    hash_refresh_token, needs_rehash, validate_password_strength, verify_password,
+    create_access_token, dummy_password_hash, generate_refresh_token, hash_password_guarded,
+    hash_refresh_token, needs_rehash, validate_password_strength, verify_password_guarded,
 };
 use crate::state::AppState;
 use crate::timeutil::{now_plus_seconds, now_text};
@@ -62,10 +62,23 @@ async fn issue_token_pair(
 async fn register(
     State(state): State<AppState>,
     client: ClientInfo,
+    OptionalUser(caller): OptionalUser,
     ApiJson(payload): ApiJson<RegisterRequest>,
 ) -> ApiResult<crate::error::ApiOk<LoginResponse>> {
-    if !state.runtime.get().allow_registration {
+    let root_caller = caller.as_ref().map(|user| user.is_root()).unwrap_or(false);
+    if !state.runtime.get().allow_registration && !root_caller {
         return Err(AppError::forbidden("当前站点已关闭注册"));
+    }
+    let register_key = format!("register|{}", client.ip);
+    if !root_caller {
+        let locked = state.limiter.locked_seconds(&register_key);
+        if locked > 0 {
+            return Err(
+                AppError::rate_limited(format!("注册请求过于频繁，请 {locked} 秒后重试"))
+                    .with_retry_after(locked as u64),
+            );
+        }
+        state.limiter.register_failure(&register_key);
     }
     payload.validate()?;
     let username = payload.username.trim().to_string();
@@ -84,10 +97,7 @@ async fn register(
         return Err(AppError::conflict("用户名已被占用"));
     }
 
-    let password = payload.password.clone();
-    let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
-        .await
-        .map_err(|_| AppError::internal("密码处理失败"))?;
+    let password_hash = hash_password_guarded(&state, payload.password.clone()).await?;
 
     let nickname: String = payload
         .nickname
@@ -134,8 +144,22 @@ async fn login(
 ) -> ApiResult<crate::error::ApiOk<LoginResponse>> {
     let account = payload.account.trim().to_string();
     let key = format!("{}|{}", client.ip, account.to_lowercase());
+    let ip_key = format!("login-ip|{}", client.ip);
 
     let locked = state.limiter.locked_seconds(&key);
+    if locked > 0 {
+        return Err(
+            AppError::rate_limited(format!("登录失败次数过多，请 {locked} 秒后重试"))
+                .with_retry_after(locked as u64),
+        );
+    }
+    let ip_locked = state.ip_limiter.locked_seconds(&ip_key);
+    if ip_locked > 0 {
+        return Err(
+            AppError::rate_limited(format!("登录尝试过于频繁，请 {ip_locked} 秒后重试"))
+                .with_retry_after(ip_locked as u64),
+        );
+    }
 
     let user = sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE username = ?")
         .bind(&account)
@@ -143,33 +167,23 @@ async fn login(
         .await?;
 
     let Some(user) = user else {
-        let password = payload.password.clone();
-        let _ = tokio::task::spawn_blocking(move || verify_password(&password, dummy_password_hash()))
-            .await;
-        if locked > 0 {
-            return Err(
-                AppError::rate_limited(format!("登录失败次数过多，请 {locked} 秒后重试"))
-                    .with_retry_after(locked as u64),
-            );
-        }
+        let dummy = dummy_password_hash().to_string();
+        let _ = verify_password_guarded(&state, payload.password.clone(), dummy).await;
         state.limiter.register_failure(&key);
+        state.ip_limiter.register_failure(&ip_key);
         tracing::info!("登录失败 account={} ip={}", account, client.ip);
         return Err(AppError::unauthorized("用户名或密码错误"));
     };
 
-    let password = payload.password.clone();
-    let stored = user.password_hash.clone();
-    let matched = tokio::task::spawn_blocking(move || verify_password(&password, &stored))
-        .await
-        .unwrap_or(false);
+    let matched = verify_password_guarded(
+        &state,
+        payload.password.clone(),
+        user.password_hash.clone(),
+    )
+    .await?;
     if !matched {
-        if locked > 0 {
-            return Err(
-                AppError::rate_limited(format!("登录失败次数过多，请 {locked} 秒后重试"))
-                    .with_retry_after(locked as u64),
-            );
-        }
         state.limiter.register_failure(&key);
+        state.ip_limiter.register_failure(&ip_key);
         tracing::info!("登录失败 account={} ip={}", account, client.ip);
         return Err(AppError::unauthorized("用户名或密码错误"));
     }
@@ -177,14 +191,13 @@ async fn login(
         return Err(AppError::unauthorized("账户已被禁用"));
     }
 
-    // 密码正确即放行：锁定期只拦错误密码，避免同账号被其他设备的错误重试连坐。
     state.limiter.register_success(&key);
 
     let mut password_hash = None;
     if needs_rehash(&user.password_hash) {
-        let password = payload.password.clone();
-        if let Ok(hash) = tokio::task::spawn_blocking(move || hash_password(&password)).await {
-            password_hash = Some(hash);
+        match hash_password_guarded(&state, payload.password.clone()).await {
+            Ok(hash) => password_hash = Some(hash),
+            Err(err) => tracing::warn!("密码重哈希失败，保留旧哈希：{err}"),
         }
     }
     let now = now_text();

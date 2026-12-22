@@ -20,6 +20,7 @@ mod settings;
 mod sqlutil;
 mod state;
 mod timeutil;
+mod view_dedup;
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -77,9 +78,6 @@ struct Cli {
     /// 关闭 /docs 说明页
     #[arg(long)]
     no_docs: bool,
-    /// 仅管理员可创建艺人/专辑
-    #[arg(long)]
-    admin_only_create: bool,
     /// 只初始化数据库与 root 账户后退出
     #[arg(long)]
     init_only: bool,
@@ -108,7 +106,6 @@ fn run() -> Result<(), String> {
         host_ipv6: cli.host_ipv6.clone(),
         port: cli.port,
         debug: cli.debug,
-        admin_only_create: cli.admin_only_create,
         enable_docs: !cli.no_docs,
     })?;
     let _log_guard = init_tracing(settings.debug, &settings.data_dir);
@@ -347,16 +344,20 @@ async fn guest_gate(
     }
     let (mut parts, body) = request.into_parts();
     if parts.uri.path().starts_with("/media/") {
-        match verify_media_query(parts.uri.path(), parts.uri.query(), &state.settings.secret_key) {
-            Ok(()) => return next.run(Request::from_parts(parts, body)).await,
+        return match verify_media_query(
+            parts.uri.path(),
+            parts.uri.query(),
+            &state.settings.secret_key,
+        ) {
+            Ok(()) => next.run(Request::from_parts(parts, body)).await,
             Err(MediaLinkError::Expired) => {
-                return AppError::forbidden("媒体链接已过期，请重新获取").into_response()
+                AppError::forbidden("媒体链接已过期，请重新获取").into_response()
             }
-            Err(MediaLinkError::Invalid) => {
-                return AppError::forbidden("媒体链接无效").into_response()
+            Err(MediaLinkError::Invalid) => AppError::forbidden("媒体链接无效").into_response(),
+            Err(MediaLinkError::Missing) => {
+                AppError::unauthorized("请使用媒体签名链接访问").into_response()
             }
-            Err(MediaLinkError::Missing) => {}
-        }
+        };
     }
     match load_user(&parts, &state).await {
         Some(user) => {
@@ -458,7 +459,14 @@ async fn serve(pool: SqlitePool, settings: Settings) -> Result<(), String> {
             settings.login_window_seconds,
             settings.lock_seconds,
         )),
+        ip_limiter: Arc::new(LoginRateLimiter::new(
+            settings.login_max_attempts.saturating_mul(4),
+            settings.login_window_seconds,
+            settings.lock_seconds,
+        )),
         settings: settings.clone(),
+        password_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        view_dedup: Arc::new(crate::view_dedup::ViewDedup::new(Duration::from_secs(600))),
     };
 
     let mut router = Router::new()

@@ -12,7 +12,8 @@ use serde::Deserialize;
 use crate::dto::{lyrics_out, LyricsOut, Page, TrackOut, TrackWithAlbum};
 use crate::error::{ok, ApiResult, AppError};
 use crate::extract::{
-    ApiJson, ApiMultipart, ApiPath, ApiQuery, CurrentUser, OptionalUser, Pagination,
+    field_text_limited, ApiJson, ApiMultipart, ApiPath, ApiQuery, CurrentUser, OptionalUser,
+    Pagination,
 };
 use crate::hydrate;
 use crate::lyrics::normalize_lrc;
@@ -24,8 +25,7 @@ use crate::payload::{
 };
 use crate::repo::{list_tracks, renumber_tracks, TRACK_SELECT};
 use crate::services::{
-    create_track, dedup_ids, reorder_tracks, require_album_owner,
-    require_audio_upload_permission, require_track_manager, set_track_tags, sync_track_artists,
+    create_track, dedup_ids, reorder_tracks, require_admin, set_track_tags, sync_track_artists,
     visible_album, visible_album_clause, visible_track, visible_track_clause, NewTrack,
 };
 use crate::sqlutil::{bind_all, Param};
@@ -93,8 +93,8 @@ async fn add_track(
     CurrentUser(user): CurrentUser,
     ApiJson(payload): ApiJson<TrackCreate>,
 ) -> ApiResult<crate::error::ApiOk<TrackOut>> {
+    require_admin(&user)?;
     let album = visible_album(&state.db, album_id, Some(&user)).await?;
-    require_album_owner(&user, &album)?;
 
     if payload.artist_ids.is_empty() {
         return Err(AppError::validation("body.artist_ids", "至少需要一位参与艺人"));
@@ -179,9 +179,8 @@ async fn upload_track(
     CurrentUser(user): CurrentUser,
     ApiMultipart(mut multipart): ApiMultipart,
 ) -> ApiResult<crate::error::ApiOk<TrackOut>> {
+    require_admin(&user)?;
     let album = visible_album(&state.db, album_id, Some(&user)).await?;
-    require_album_owner(&user, &album)?;
-    require_audio_upload_permission(&state, &user)?;
 
     let mut saved: Option<SavedUpload> = None;
     let mut title: Option<String> = None;
@@ -190,63 +189,58 @@ async fn upload_track(
     let mut artist_ids: Vec<i64> = Vec::new();
     let mut tags: Vec<String> = Vec::new();
 
-    while let Some(mut field) = multipart
-        .next_field()
-        .await
-        .map_err(|err| AppError::bad_request(format!("上传表单解析失败：{err}")))?
-    {
-        let name = field.name().unwrap_or_default().to_string();
-        match name.as_str() {
-            "file" => {
-                if saved.is_none() {
-                    saved = Some(save_field(&mut field, "audio", &state.settings).await?);
+    let parsed: ApiResult<()> = async {
+        while let Some(mut field) = multipart
+            .next_field()
+            .await
+            .map_err(|err| AppError::bad_request(format!("上传表单解析失败：{err}")))?
+        {
+            let name = field.name().unwrap_or_default().to_string();
+            match name.as_str() {
+                "file" => {
+                    if saved.is_none() {
+                        saved = Some(save_field(&mut field, "audio", &state.settings).await?);
+                    }
                 }
-            }
-            "title" => {
-                let value = field
-                    .text()
-                    .await
-                    .map_err(|err| AppError::bad_request(format!("title 读取失败：{err}")))?;
-                if !value.trim().is_empty() {
-                    title = Some(value);
+                "title" => {
+                    let value = field_text_limited(&mut field, "title").await?;
+                    if !value.trim().is_empty() {
+                        title = Some(value);
+                    }
                 }
-            }
-            "duration_sec" => {
-                let value = field
-                    .text()
-                    .await
-                    .map_err(|err| AppError::bad_request(format!("duration_sec 读取失败：{err}")))?;
-                if let Some(secs) = parse_form_duration(&value)? {
-                    duration = Some(secs);
+                "duration_sec" => {
+                    let value = field_text_limited(&mut field, "duration_sec").await?;
+                    if let Some(secs) = parse_form_duration(&value)? {
+                        duration = Some(secs);
+                    }
                 }
-            }
-            "order_index" => {
-                let value = field
-                    .text()
-                    .await
-                    .map_err(|err| AppError::bad_request(format!("order_index 读取失败：{err}")))?;
-                if !value.trim().is_empty() {
-                    order_index = Some(value.trim().parse::<i64>().map_err(|_| {
-                        AppError::validation("body.order_index", "必须是整数")
-                    })?);
+                "order_index" => {
+                    let value = field_text_limited(&mut field, "order_index").await?;
+                    if !value.trim().is_empty() {
+                        order_index = Some(value.trim().parse::<i64>().map_err(|_| {
+                            AppError::validation("body.order_index", "必须是整数")
+                        })?);
+                    }
                 }
+                "artist_ids" => {
+                    let value = field_text_limited(&mut field, "artist_ids").await?;
+                    artist_ids.extend(parse_form_artist_ids(&value)?);
+                }
+                "tags" => {
+                    let value = field_text_limited(&mut field, "tags").await?;
+                    tags.extend(normalize_tags(Some(&TagsInput::Text(value))));
+                }
+                _ => {}
             }
-            "artist_ids" => {
-                let value = field
-                    .text()
-                    .await
-                    .map_err(|err| AppError::bad_request(format!("artist_ids 读取失败：{err}")))?;
-                artist_ids.extend(parse_form_artist_ids(&value)?);
-            }
-            "tags" => {
-                let value = field
-                    .text()
-                    .await
-                    .map_err(|err| AppError::bad_request(format!("tags 读取失败：{err}")))?;
-                tags.extend(normalize_tags(Some(&TagsInput::Text(value))));
-            }
-            _ => {}
         }
+        Ok(())
+    }
+    .await;
+    if let Err(err) = parsed {
+        if let Some(upload) = saved.as_ref() {
+            delete_media_file(&state.settings, &state.db, Some(&upload.url), &user, true).await;
+        }
+        return Err(err);
     }
 
     let Some(upload) = saved else {
@@ -265,7 +259,6 @@ async fn upload_track(
     ))
     .bind(&upload.md5)
     .bind(clause.binds[0])
-    .bind(clause.binds[1])
     .fetch_optional(&state.db)
     .await?;
     if let Some((id, existing_title)) = existing {
@@ -334,42 +327,34 @@ async fn parse_audio_form(
     let mut saved: Option<SavedUpload> = None;
     let mut duration_raw: Option<String> = None;
 
-    loop {
-        let mut field = match multipart.next_field().await {
-            Ok(Some(field)) => field,
-            Ok(None) => break,
-            Err(err) => {
-                if let Some(upload) = saved.as_ref() {
-                    delete_media_file(&state.settings, &state.db, Some(&upload.url), user, true).await;
+    let parsed: ApiResult<()> = async {
+        loop {
+            let Some(mut field) = multipart
+                .next_field()
+                .await
+                .map_err(|err| AppError::bad_request(format!("上传表单解析失败：{err}")))?
+            else {
+                break;
+            };
+            let name = field.name().unwrap_or_default().to_string();
+            match name.as_str() {
+                "file" if saved.is_none() => {
+                    saved = Some(save_field(&mut field, "audio", &state.settings).await?);
                 }
-                return Err(AppError::bad_request(format!("上传表单解析失败：{err}")));
-            }
-        };
-        let name = field.name().unwrap_or_default().to_string();
-        match name.as_str() {
-            "file" if saved.is_none() => {
-                saved = Some(save_field(&mut field, "audio", &state.settings).await?);
-            }
-            "duration_sec" => {
-                match field.text().await {
-                    Ok(value) => duration_raw = Some(value),
-                    Err(err) => {
-                        if let Some(upload) = saved.as_ref() {
-                            delete_media_file(
-                                &state.settings,
-                                &state.db,
-                                Some(&upload.url),
-                                user,
-                                true,
-                            )
-                            .await;
-                        }
-                        return Err(AppError::bad_request(format!("duration_sec 读取失败：{err}")));
-                    }
+                "duration_sec" => {
+                    duration_raw = Some(field_text_limited(&mut field, "duration_sec").await?);
                 }
+                _ => {}
             }
-            _ => {}
         }
+        Ok(())
+    }
+    .await;
+    if let Err(err) = parsed {
+        if let Some(upload) = saved.as_ref() {
+            delete_media_file(&state.settings, &state.db, Some(&upload.url), user, true).await;
+        }
+        return Err(err);
     }
     let upload = saved.ok_or_else(|| AppError::bad_request("缺少上传文件"))?;
     Ok((upload, duration_raw))
@@ -392,7 +377,6 @@ async fn apply_audio_replacement(
     .bind(&upload.md5)
     .bind(track.id)
     .bind(clause.binds[0])
-    .bind(clause.binds[1])
     .fetch_optional(&state.db)
     .await?;
     if let Some((id, title)) = existing {
@@ -444,9 +428,8 @@ async fn replace_track_audio(
     CurrentUser(user): CurrentUser,
     ApiMultipart(multipart): ApiMultipart,
 ) -> ApiResult<crate::error::ApiOk<TrackWithAlbum>> {
-    let (track, album) = visible_track(&state.db, track_id, Some(&user)).await?;
-    require_track_manager(&user, &album)?;
-    require_audio_upload_permission(&state, &user)?;
+    require_admin(&user)?;
+    let (track, _) = visible_track(&state.db, track_id, Some(&user)).await?;
 
     let (upload, duration_raw) = parse_audio_form(&state, &user, multipart).await?;
     let outcome = match parse_form_duration(duration_raw.as_deref().unwrap_or_default()) {
@@ -473,8 +456,8 @@ async fn reorder_album_tracks(
     CurrentUser(user): CurrentUser,
     ApiJson(payload): ApiJson<TrackReorderRequest>,
 ) -> ApiResult<crate::error::ApiOk<Vec<TrackOut>>> {
+    require_admin(&user)?;
     let album = visible_album(&state.db, album_id, Some(&user)).await?;
-    require_album_owner(&user, &album)?;
 
     let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     reorder_tracks(&mut tx, album.id, &payload.track_ids).await?;
@@ -738,8 +721,8 @@ async fn update_track(
     CurrentUser(user): CurrentUser,
     ApiJson(payload): ApiJson<TrackUpdate>,
 ) -> ApiResult<crate::error::ApiOk<TrackWithAlbum>> {
+    require_admin(&user)?;
     let (track, album) = visible_track(&state.db, track_id, Some(&user)).await?;
-    require_track_manager(&user, &album)?;
 
     // 先把所有字段校验完，再开事务，避免中途失败留下半成品。
     let title = match payload.title.as_deref() {
@@ -791,12 +774,9 @@ async fn update_track(
         .as_ref()
         .map(|value| normalize_tags(value.as_ref()));
 
-    // 换专辑需要同时是目标专辑的所有者，否则拒绝，避免把歌塞进别人的专辑。
     let target_album = match payload.album_id {
         Some(id) if id != album.id => {
-            let target = visible_album(&state.db, id, Some(&user)).await?;
-            require_album_owner(&user, &target)?;
-            Some(target)
+            Some(visible_album(&state.db, id, Some(&user)).await?)
         }
         _ => None,
     };
@@ -879,8 +859,8 @@ async fn delete_track(
     ApiPath(track_id): ApiPath<i64>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<crate::error::ApiOk<serde_json::Value>> {
+    require_admin(&user)?;
     let (track, album) = visible_track(&state.db, track_id, Some(&user)).await?;
-    require_track_manager(&user, &album)?;
     let audio_url = track.audio_url.clone();
 
     let mut tx = crate::sqlutil::begin_write(&state.db).await?;
@@ -913,8 +893,8 @@ async fn put_lyrics(
     CurrentUser(user): CurrentUser,
     ApiJson(payload): ApiJson<LyricsUpdate>,
 ) -> ApiResult<crate::error::ApiOk<LyricsOut>> {
-    let (track, album) = visible_track(&state.db, track_id, Some(&user)).await?;
-    require_track_manager(&user, &album)?;
+    require_admin(&user)?;
+    let (track, _) = visible_track(&state.db, track_id, Some(&user)).await?;
     let lyrics = normalize_lrc(&payload.lyrics)?;
     let now = now_text();
     sqlx::query("UPDATE tracks SET lyrics = ?, updated_at = ? WHERE id = ?")
@@ -931,8 +911,8 @@ async fn delete_lyrics(
     ApiPath(track_id): ApiPath<i64>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<crate::error::ApiOk<serde_json::Value>> {
-    let (track, album) = visible_track(&state.db, track_id, Some(&user)).await?;
-    require_track_manager(&user, &album)?;
+    require_admin(&user)?;
+    let (track, _) = visible_track(&state.db, track_id, Some(&user)).await?;
     sqlx::query("UPDATE tracks SET lyrics = NULL, updated_at = ? WHERE id = ?")
         .bind(now_text())
         .bind(track.id)

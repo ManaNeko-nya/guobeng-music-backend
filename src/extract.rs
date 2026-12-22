@@ -264,6 +264,35 @@ where
     }
 }
 
+/// 上传表单文本字段的读取上限，避免单个文本字段占用大量内存。
+const MAX_FORM_TEXT_BYTES: usize = 64 * 1024;
+
+pub async fn field_text_limited(
+    field: &mut axum::extract::multipart::Field<'_>,
+    label: &str,
+) -> ApiResult<String> {
+    let mut buffer = Vec::new();
+    loop {
+        match field.chunk().await {
+            Ok(Some(chunk)) => {
+                if buffer.len() + chunk.len() > MAX_FORM_TEXT_BYTES {
+                    return Err(AppError::bad_request(format!(
+                        "{label} 内容过长（最大 {} KB）",
+                        MAX_FORM_TEXT_BYTES / 1024
+                    )));
+                }
+                buffer.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                return Err(AppError::bad_request(format!("{label} 读取失败：{err}")));
+            }
+        }
+    }
+    String::from_utf8(buffer)
+        .map_err(|_| AppError::bad_request(format!("{label} 不是合法的 UTF-8 文本")))
+}
+
 pub struct ApiMultipart(pub axum::extract::Multipart);
 
 impl FromRequest<AppState> for ApiMultipart {
@@ -292,11 +321,4 @@ where
             Err(_) => Err(AppError::validation("path", "路径参数格式不正确")),
         }
     }
-}
-
-pub fn require_admin_only_create(state: &AppState, user: &UserRow, what: &str) -> ApiResult<()> {
-    if state.settings.admin_only_create && !user.is_admin() {
-        return Err(AppError::forbidden(format!("仅管理员可以创建{what}")));
-    }
-    Ok(())
 }

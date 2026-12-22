@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 
-use crate::timeutil::to_iso;
+use crate::timeutil::{opt_iso, to_iso};
 
 #[derive(Debug, Serialize)]
 pub struct Page<T> {
@@ -56,6 +56,25 @@ pub struct UserPrivate {
     pub last_login_at: Option<String>,
 }
 
+/// 账户管理视角的用户信息（仅 root 可见）。
+#[derive(Debug, Serialize)]
+pub struct UserAdminOut {
+    #[serde(flatten)]
+    pub base: UserPublic,
+    pub active: bool,
+    pub last_login_at: Option<String>,
+}
+
+impl From<&crate::models::UserRow> for UserAdminOut {
+    fn from(row: &crate::models::UserRow) -> Self {
+        Self {
+            base: UserPublic::from(row),
+            active: row.active(),
+            last_login_at: opt_iso(&row.last_login_at),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub struct ArtistBrief {
     pub id: i64,
@@ -87,7 +106,6 @@ impl From<&crate::models::ArtistRow> for ArtistBrief {
 pub struct ArtistDetail {
     #[serde(flatten)]
     pub base: ArtistBrief,
-    pub owner_id: Option<String>,
     pub albums: Vec<AlbumBrief>,
 }
 
@@ -116,7 +134,6 @@ pub struct AlbumBrief {
 pub struct AlbumDetail {
     #[serde(flatten)]
     pub base: AlbumBrief,
-    pub owner_id: Option<String>,
     pub tracks: Vec<TrackOut>,
 }
 

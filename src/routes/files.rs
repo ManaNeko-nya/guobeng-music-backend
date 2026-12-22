@@ -10,8 +10,8 @@ use serde::Deserialize;
 use crate::dto::UploadOut;
 use crate::error::{ok, ApiResult, AppError};
 use crate::extract::{ApiMultipart, ApiQuery, CurrentUser};
-use crate::media::{is_audio_kind, register_upload, save_field};
-use crate::services::require_audio_upload_permission;
+use crate::media::{register_upload, save_field, KIND_AVATAR};
+use crate::services::require_admin;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -33,8 +33,8 @@ async fn upload_file(
     ApiMultipart(mut multipart): ApiMultipart,
 ) -> ApiResult<crate::error::ApiOk<UploadOut>> {
     let kind = query.kind.unwrap_or_else(|| "cover".to_string());
-    if is_audio_kind(&kind) {
-        require_audio_upload_permission(&state, &user)?;
+    if kind != KIND_AVATAR {
+        require_admin(&user)?;
     }
 
     let mut saved = None;

@@ -10,7 +10,9 @@ use serde::Deserialize;
 
 use crate::dto::{AlbumBrief, AlbumDetail, Page};
 use crate::error::{ok, ApiResult, AppError};
-use crate::extract::{ApiJson, ApiPath, ApiQuery, CurrentUser, OptionalUser, Pagination};
+use crate::extract::{
+    ApiJson, ApiPath, ApiQuery, ClientInfo, CurrentUser, OptionalUser, Pagination,
+};
 use crate::hydrate;
 use crate::media::delete_media_file;
 use crate::models::AlbumRow;
@@ -19,8 +21,7 @@ use crate::payload::{
 };
 use crate::repo::{list_tracks, ALBUM_SELECT};
 use crate::services::{
-    album_media_urls, dedup_ids, require_album_owner, require_owner_or_admin, set_album_tags,
-    sync_album_artists, visible_album,
+    admin_flag, dedup_ids, require_admin, set_album_tags, sync_album_artists, visible_album,
 };
 use crate::sqlutil::{bind_all, Param};
 use crate::state::AppState;
@@ -30,7 +31,6 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/albums", get(list_albums).post(create_album))
         .route("/albums/search", get(search_albums))
-        .route("/albums/mine", get(my_albums))
         .route("/albums/recommendations", get(recommendations))
         .route("/albums/{album_id}", get(get_album).patch(update_album).delete(delete_album))
 }
@@ -60,9 +60,14 @@ struct AlbumFilter {
     params: Vec<Param>,
 }
 
-fn build_filter(alias: &str, query: &AlbumQuery, search: Option<crate::search::Clause>) -> AlbumFilter {
-    let mut sql = format!("WHERE {alias}.is_public = 1");
-    let mut params = Vec::new();
+fn build_filter(
+    alias: &str,
+    query: &AlbumQuery,
+    search: Option<crate::search::Clause>,
+    admin: i64,
+) -> AlbumFilter {
+    let mut sql = format!("WHERE ({alias}.is_public = 1 OR ? = 1)");
+    let mut params = vec![Param::Int(admin)];
 
     if let Some(search) = search {
         sql.push_str(" AND ");
@@ -111,6 +116,7 @@ struct AlbumCandidate {
 async fn query_albums_relaxed(
     state: &AppState,
     pagination: Pagination,
+    user: Option<&crate::models::UserRow>,
     query: &AlbumQuery,
     field: Option<crate::search::Field>,
     keyword: &str,
@@ -122,7 +128,7 @@ async fn query_albums_relaxed(
     let tokens = crate::search::tokenize(keyword);
 
     let score = crate::search::album_score("al2", field, keyword);
-    let filter = build_filter("al2", query, None);
+    let filter = build_filter("al2", query, None, admin_flag(user));
     let sql = format!(
         "SELECT al2.id AS id, al2.title AS title, COALESCE(al2.description, '') AS description,
                 COALESCE((SELECT group_concat(name, ' ') FROM album_tags WHERE album_id = al2.id), '') AS album_tags,
@@ -179,6 +185,7 @@ async fn query_albums_relaxed(
 pub(crate) async fn query_albums(
     state: &AppState,
     pagination: Pagination,
+    user: Option<&crate::models::UserRow>,
     query: AlbumQuery,
 ) -> ApiResult<Page<AlbumBrief>> {
     let field = crate::search::parse_field(crate::search::Scope::Album, query.field.as_deref())?;
@@ -188,7 +195,7 @@ pub(crate) async fn query_albums(
     let apply_keyword = !keyword.is_empty();
     if apply_keyword && mode == crate::search::MatchMode::Fuzzy {
         // 空结果就是空结果，不再退回默认列表。
-        return query_albums_relaxed(state, pagination, &query, field, &keyword).await;
+        return query_albums_relaxed(state, pagination, user, &query, field, &keyword).await;
     }
 
     let search = if apply_keyword {
@@ -196,7 +203,7 @@ pub(crate) async fn query_albums(
     } else {
         None
     };
-    let filter = build_filter("al", &query, search);
+    let filter = build_filter("al", &query, search, admin_flag(user));
     let count_sql = format!("SELECT COUNT(*) FROM albums al {}", filter.sql);
     let total = bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &filter.params)
         .fetch_one(&state.db)
@@ -228,41 +235,19 @@ pub(crate) async fn query_albums(
 async fn list_albums(
     State(state): State<AppState>,
     pagination: Pagination,
+    OptionalUser(user): OptionalUser,
     ApiQuery(query): ApiQuery<AlbumQuery>,
 ) -> ApiResult<crate::error::ApiOk<Page<AlbumBrief>>> {
-    Ok(ok(query_albums(&state, pagination, query).await?))
+    Ok(ok(query_albums(&state, pagination, user.as_ref(), query).await?))
 }
 
 async fn search_albums(
     State(state): State<AppState>,
     pagination: Pagination,
+    OptionalUser(user): OptionalUser,
     ApiQuery(query): ApiQuery<AlbumQuery>,
 ) -> ApiResult<crate::error::ApiOk<Page<AlbumBrief>>> {
-    Ok(ok(query_albums(&state, pagination, query).await?))
-}
-
-async fn my_albums(
-    State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
-    pagination: Pagination,
-) -> ApiResult<crate::error::ApiOk<Page<AlbumBrief>>> {
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM albums WHERE owner_id = ?")
-        .bind(user.id)
-        .fetch_one(&state.db)
-        .await?;
-    let rows = sqlx::query_as::<_, AlbumRow>(&format!(
-        "{ALBUM_SELECT} WHERE al.owner_id = ? ORDER BY al.updated_at DESC, al.id DESC LIMIT ? OFFSET ?"
-    ))
-    .bind(user.id)
-    .bind(pagination.page_size)
-    .bind(pagination.offset())
-    .fetch_all(&state.db)
-    .await?;
-
-    let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
-    let mut albums = hydrate::albums_brief(&state.db, &ids).await?;
-    let items = ids.iter().filter_map(|id| albums.remove(id)).collect();
-    Ok(ok(Page::new(items, total, pagination.page, pagination.page_size)))
+    Ok(ok(query_albums(&state, pagination, user.as_ref(), query).await?))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -331,7 +316,6 @@ async fn album_detail(state: &AppState, album: &AlbumRow) -> ApiResult<AlbumDeta
 
     Ok(AlbumDetail {
         base: brief,
-        owner_id: hydrate::owner_uuid(&state.db, album.owner_id).await,
         tracks,
     })
 }
@@ -345,11 +329,12 @@ struct DetailQuery {
 async fn get_album(
     State(state): State<AppState>,
     ApiPath(album_id): ApiPath<i64>,
+    client: ClientInfo,
     OptionalUser(user): OptionalUser,
     ApiQuery(query): ApiQuery<DetailQuery>,
 ) -> ApiResult<crate::error::ApiOk<AlbumDetail>> {
     let album = visible_album(&state.db, album_id, user.as_ref()).await?;
-    if query.count_view.unwrap_or(true) {
+    if query.count_view.unwrap_or(true) && state.view_dedup.should_count(album.id, &client.ip) {
         sqlx::query("UPDATE albums SET view_count = view_count + 1 WHERE id = ?")
             .bind(album.id)
             .execute(&state.db)
@@ -363,12 +348,11 @@ async fn create_album(
     CurrentUser(user): CurrentUser,
     ApiJson(payload): ApiJson<AlbumCreate>,
 ) -> ApiResult<crate::error::ApiOk<AlbumDetail>> {
-    crate::extract::require_admin_only_create(&state, &user, "专辑")?;
+    require_admin(&user)?;
 
     let artist = crate::repo::fetch_artist(&state.db, payload.artist_id)
         .await?
         .ok_or_else(|| AppError::not_found("艺人不存在"))?;
-    require_owner_or_admin(&user, artist.owner_id)?;
 
     let title = payload.title.trim().to_string();
     if title.is_empty() {
@@ -406,9 +390,9 @@ async fn create_album(
     let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     let album_id: i64 = sqlx::query_scalar(
         "INSERT INTO albums (artist_id, title, cover_url, description, album_type,
-                             release_year, release_date, score, owner_id, view_count, is_public,
+                             release_year, release_date, score, view_count, is_public,
                              created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?) RETURNING id",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?) RETURNING id",
     )
     .bind(artist.id)
     .bind(&title)
@@ -418,7 +402,6 @@ async fn create_album(
     .bind(release_year)
     .bind(&release_date)
     .bind(payload.score)
-    .bind(user.id)
     .bind(if payload.is_public { 1 } else { 0 })
     .bind(&now)
     .bind(&now)
@@ -437,7 +420,7 @@ async fn create_album(
     let album = crate::repo::fetch_album(&state.db, album_id)
         .await?
         .ok_or_else(|| AppError::not_found("专辑不存在"))?;
-    tracing::info!("创建专辑 id={} title={} owner={}", album.id, album.title, user.uuid);
+    tracing::info!("创建专辑 id={} title={} by={}", album.id, album.title, user.uuid);
     Ok(ok(album_detail(&state, &album).await?))
 }
 
@@ -447,10 +430,10 @@ async fn update_album(
     CurrentUser(user): CurrentUser,
     ApiJson(payload): ApiJson<AlbumUpdate>,
 ) -> ApiResult<crate::error::ApiOk<AlbumDetail>> {
+    require_admin(&user)?;
     let album = crate::repo::fetch_album(&state.db, album_id)
         .await?
         .ok_or_else(|| AppError::not_found("专辑不存在"))?;
-    require_album_owner(&user, &album)?;
 
     let old_cover = album.cover_url.clone();
     let mut title = album.title.clone();
@@ -583,17 +566,28 @@ async fn delete_album(
     ApiPath(album_id): ApiPath<i64>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<crate::error::ApiOk<serde_json::Value>> {
+    require_admin(&user)?;
     let album = crate::repo::fetch_album(&state.db, album_id)
         .await?
         .ok_or_else(|| AppError::not_found("专辑不存在"))?;
-    require_album_owner(&user, &album)?;
 
-    let media = album_media_urls(&state.db, &album).await;
+    let cover = album.cover_url.clone().into_iter().collect::<Vec<_>>();
+    let mut tx = crate::sqlutil::begin_write(&state.db).await?;
+    let track_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE album_id = ?")
+        .bind(album.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if track_count > 0 {
+        return Err(AppError::conflict(format!(
+            "专辑下仍有 {track_count} 首歌曲，请先删除歌曲后再删除专辑"
+        )));
+    }
     sqlx::query("DELETE FROM albums WHERE id = ?")
         .bind(album.id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
-    for url in &media {
+    tx.commit().await?;
+    for url in &cover {
         delete_media_file(&state.settings, &state.db, Some(url), &user, false).await;
     }
     tracing::info!("删除专辑 id={} by={}", album_id, user.uuid);

@@ -70,6 +70,7 @@ async fn search_all(
             query_albums(
                 &state,
                 pagination,
+                user.as_ref(),
                 AlbumQuery {
                     q: query.q,
                     field: query.field,

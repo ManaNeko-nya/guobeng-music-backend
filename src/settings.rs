@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 
 pub const APP_NAME: &str = "Guobeng Music Server";
 pub const API_PREFIX: &str = "/api/v1";
-pub const API_VERSION: &str = "2.11.0";
+pub const API_VERSION: &str = "2.13.0";
 
 pub const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 pub const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus"];
@@ -35,7 +35,6 @@ pub struct Overrides {
     pub host_ipv6: Option<String>,
     pub port: Option<u16>,
     pub debug: bool,
-    pub admin_only_create: bool,
     pub enable_docs: bool,
 }
 
@@ -53,7 +52,6 @@ pub struct Settings {
     pub secret_key: String,
     pub access_token_ttl: i64,
     pub refresh_token_ttl: i64,
-    pub admin_only_create: bool,
     pub enable_docs: bool,
     pub cors_origins: Vec<String>,
     pub login_max_attempts: usize,
@@ -106,8 +104,6 @@ impl Settings {
         validate_bind_addresses(&host, &host_ipv6)?;
 
         let debug = overrides.debug || env_flag("MUSIC_SERVER_DEBUG");
-        let admin_only_create = overrides.admin_only_create
-            || env_flag("MUSIC_SERVER_ADMIN_ONLY_CREATE");
         let enable_docs = if overrides.enable_docs {
             env_flag_default("MUSIC_SERVER_ENABLE_DOCS", true)
         } else {
@@ -135,7 +131,6 @@ impl Settings {
             secret_key,
             access_token_ttl: 30 * 60,
             refresh_token_ttl: 7 * 24 * 3600,
-            admin_only_create,
             enable_docs,
             cors_origins,
             login_max_attempts: 8,
@@ -297,10 +292,13 @@ pub fn ensure_config(base_dir: &Path) {
     let mut map = read_config_object(&path);
     let before = map.clone();
 
-    for key in ["allow_registration", "allow_user_audio_upload", "allow_guest"] {
+    for key in ["allow_registration", "allow_guest"] {
         if !map.contains_key(key) {
             map.insert(key.to_string(), Value::Bool(true));
         }
+    }
+    for removed in ["allow_user_audio_upload", "admin_only_create"] {
+        map.remove(removed);
     }
     if !map.contains_key("backend_port") {
         map.insert("backend_port".to_string(), Value::from(DEFAULT_PORT));

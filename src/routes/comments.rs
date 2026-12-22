@@ -1,4 +1,4 @@
-//! 歌曲评论：主楼分页、一层回复、作者/专辑主/管理员删除。
+//! 歌曲评论：主楼分页、一层回复、作者/管理员删除。
 
 use axum::{
     extract::State,
@@ -14,9 +14,7 @@ use crate::extract::{ApiJson, ApiPath, ApiQuery, CurrentUser, OptionalUser, Pagi
 use crate::models::CommentRow;
 use crate::payload::CommentCreate;
 use crate::repo::{COMMENT_SELECT, fetch_comment};
-use crate::services::{
-    can_manage_authored_content, require_track_manager, visible_track,
-};
+use crate::services::{require_admin, visible_track};
 use crate::state::AppState;
 use crate::timeutil::now_text;
 
@@ -196,8 +194,8 @@ async fn delete_comment(
     let comment = fetch_comment(&state.db, comment_id)
         .await?
         .ok_or_else(|| AppError::not_found("评论不存在"))?;
-    let (_, album) = visible_track(&state.db, comment.track_id, Some(&user)).await?;
-    if !can_manage_authored_content(&user, comment.user_id, album.owner_id) {
+    visible_track(&state.db, comment.track_id, Some(&user)).await?;
+    if !user.is_admin() && comment.user_id != Some(user.id) {
         return Err(AppError::forbidden("只能删除自己发表的评论"));
     }
 
@@ -214,8 +212,8 @@ async fn clear_comments(
     ApiPath(track_id): ApiPath<i64>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<crate::error::ApiOk<serde_json::Value>> {
-    let (track, album) = visible_track(&state.db, track_id, Some(&user)).await?;
-    require_track_manager(&user, &album)?;
+    require_admin(&user)?;
+    let (track, _) = visible_track(&state.db, track_id, Some(&user)).await?;
 
     let total: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM comments WHERE track_id = ?")

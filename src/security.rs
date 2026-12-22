@@ -13,6 +13,9 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::error::{ApiResult, AppError};
+use crate::state::AppState;
+
 pub const PASSWORD_SCHEME: &str = "pbkdf2_sha256";
 pub const PBKDF2_ITERATIONS: u32 = 600_000;
 const SALT_BYTES: usize = 16;
@@ -53,6 +56,38 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
     let mut actual = vec![0u8; expected.len()];
     pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, iterations, &mut actual);
     constant_time_eq(&actual, &expected)
+}
+
+fn acquire_password_slot(state: &AppState) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+    state
+        .password_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::unavailable("服务器繁忙，请稍后重试").with_retry_after(2))
+}
+
+pub async fn hash_password_guarded(state: &AppState, password: String) -> ApiResult<String> {
+    let _slot = acquire_password_slot(state)?;
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|err| {
+            tracing::error!("密码哈希任务异常：{err}");
+            AppError::internal("密码处理失败")
+        })
+}
+
+pub async fn verify_password_guarded(
+    state: &AppState,
+    password: String,
+    stored: String,
+) -> ApiResult<bool> {
+    let _slot = acquire_password_slot(state)?;
+    tokio::task::spawn_blocking(move || verify_password(&password, &stored))
+        .await
+        .map_err(|err| {
+            tracing::error!("密码校验任务异常：{err}");
+            AppError::internal("密码校验失败")
+        })
 }
 
 /// 等长比较，耗时与差异位置无关。
@@ -240,7 +275,7 @@ impl LoginRateLimiter {
         };
         // 日志放在锁外：写日志再快也不应该占着限流器的锁。
         if locked_hit {
-            tracing::warn!("登录失败次数过多，已临时锁定 key={key}");
+            tracing::warn!("失败次数过多，已临时锁定 key={key}");
         }
     }
 

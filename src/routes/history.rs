@@ -12,7 +12,7 @@ use crate::extract::{ApiJson, ApiPath, CurrentUser, Pagination};
 use crate::hydrate;
 use crate::models::HistoryRow;
 use crate::payload::HistoryUpsert;
-use crate::services::{can_manage_authored_content, visible_album, visible_track};
+use crate::services::{visible_album, visible_track};
 use crate::state::AppState;
 use crate::timeutil::now_text;
 
@@ -38,7 +38,6 @@ async fn list_history(
     let filter = format!("WHERE h.user_id = ? AND {}", visible_history_sql());
     let total: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM listen_history h {filter}"))
         .bind(user.id)
-        .bind(user.id)
         .bind(admin)
         .fetch_one(&state.db)
         .await?;
@@ -48,7 +47,6 @@ async fn list_history(
          FROM listen_history h {filter}
          ORDER BY h.updated_at DESC, h.id DESC LIMIT ? OFFSET ?"
     ))
-    .bind(user.id)
     .bind(user.id)
     .bind(admin)
     .bind(pagination.page_size)
@@ -125,7 +123,7 @@ async fn upsert_history(
     if payload.duration_sec < 0.0 {
         return Err(AppError::validation("body.duration_sec", "必须大于等于 0"));
     }
-    let (track, album) = visible_track(&state.db, payload.track_id, Some(&user)).await?;
+    let (track, _) = visible_track(&state.db, payload.track_id, Some(&user)).await?;
     let existing = find_history(&state, user.id, track.id).await?;
     let now = now_text();
 
@@ -168,11 +166,8 @@ async fn upsert_history(
         .await?,
     };
 
-    // 歌曲时长属于专辑元数据：只有专辑创建者/管理员上报才写回。
-    if payload.duration_sec > 0.0
-        && track.duration_sec.is_none()
-        && can_manage_authored_content(&user, None, album.owner_id)
-    {
+    // 歌曲时长属于歌曲元数据：仅管理员播放上报时补写。
+    if payload.duration_sec > 0.0 && track.duration_sec.is_none() && user.is_admin() {
         sqlx::query("UPDATE tracks SET duration_sec = ? WHERE id = ?")
             .bind(payload.duration_sec.min(24.0 * 3600.0))
             .bind(track.id)

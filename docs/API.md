@@ -1,6 +1,6 @@
 # Guobeng Music Server API 文档
 
-> 版本：2.11.0 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
+> 版本：2.13.0 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
 >
 > 音乐库层级：**艺人 Artist → 专辑 Album → 歌曲 Track**；歌词以 LRC 文本保存在歌曲上。
 > 前端服务只通过本文档的 JSON API 访问后端；安卓端同样直接调用这些接口。
@@ -35,12 +35,12 @@
 | 200 | 成功 | 查询、更新、删除 |
 | 400 | 参数业务校验失败 | 密码强度不足、歌词格式错误、空标题 |
 | 401 | 未登录 / 令牌失效 | 缺少或过期 token；`allow_guest=false` 时访问任意非登录接口 |
-| 403 | 无权限 | 修改他人内容、普通用户上传被关闭、仅管理员可创建、媒体签名链接过期或无效 |
-| 404 | 资源不存在或不可见 | 私有专辑对非所有者表现为不存在 |
-| 409 | 资源冲突 | 用户名/艺人名重复、重复收藏、列表重名、音频 MD5 重复 |
+| 403 | 无权限 | 普通用户调用内容管理接口（艺人/专辑/歌曲/上传/歌词）、账户管理接口非 root 调用、媒体签名链接过期或无效 |
+| 404 | 资源不存在或不可见 | 私有专辑对普通用户与游客表现为不存在 |
+| 409 | 资源冲突 | 用户名/艺人名重复、专辑下仍有歌曲、艺人仍是专辑主艺人、重复收藏、列表重名、音频 MD5 重复 |
 | 416 | 请求范围不可满足 | 媒体 `Range` 越界（带 `Content-Range: bytes */总长`） |
 | 422 | 请求体/查询参数结构校验失败 | 缺少必填字段、`page_size=101`、路径参数格式错误（`field` 为 `path`）、非法媒体路径 |
-| 429 | 频率限制 | 登录失败次数过多，响应带 `Retry-After` |
+| 429 | 频率限制 | 登录 / 注册 / 改密失败次数过多，响应带 `Retry-After` |
 | 500 | 服务端异常 | 真正的未预期错误 |
 | 503 | 服务繁忙 | 数据库写锁冲突、连接池耗尽；可重试，响应带 `Retry-After` |
 | 504 | 请求超时 | 单请求处理超过 30 秒（上传类接口不设限） |
@@ -52,29 +52,45 @@
 - 登出吊销 refresh token；`logout-all` 吊销该用户全部令牌；
 - **修改密码会使该用户全部 refresh token 失效**，旧设备需要重新登录；
 - **root 与普通账户一样可从任意地址登录**；建议另建 `admin` 账户日常使用，不要长期使用 root；
-- **登录限流**：同一 `IP + 账号` 连续失败 8 次锁定 5 分钟；锁定期内**密码正确仍然放行**，
-  只拒绝错误密码，返回 `429` 与 `Retry-After`；
+- **登录限流**：同一 `IP + 账号` 连续失败 8 次锁定 5 分钟；同一 IP 累计失败 32 次
+  锁定 5 分钟（防止轮换账号绕过）。锁定期内直接返回 `429` 与 `Retry-After`，
+  不再校验密码、也不签发令牌；
+- **注册与改密限流**：同一 IP 注册请求 5 分钟内最多 8 次（含成功注册）；
+  `/users/me/password` 同一 `账号 + IP` 原密码错误 5 分钟内最多 8 次；
+- **密码计算并发上限**：同时最多执行 2 个 PBKDF2 计算，超出时返回 `503`（`Retry-After: 2`）；
 - **密码哈希**：PBKDF2-HMAC-SHA256、600,000 轮、16 字节随机盐；哈希串自带算法与轮数，
   调整参数后旧密码仍可登录，并在下次登录成功时自动重哈希。
 
 ### 1.4 权限记号
 
+角色分 `user`（普通用户）/ `admin`（管理员）/ `root`（超级管理员），职责边界如下：
+
+- **root**：允许一切操作。可以管理全部内容与账户，也是唯一可以使用账户管理接口、
+  并唯一可以越过 `allow_registration` 的角色。
+- **admin**：只负责内容管理。可查看、新增、修改、删除任意艺人 / 专辑 / 歌曲 / 歌词 / 评论，
+  可上传与更换音源、强制下架专辑（`is_public=false`）、查看私有专辑；不能访问账户管理接口，
+  也不能删除或降级账户（`/users`、`/users/{uuid}` 的 PATCH/DELETE 均 403）。
+- **user**：只读公开内容，并管理**自己的账户数据**：收藏、收藏歌单（列表）、播放历史、
+  自己发表的评论、个人资料与头像、密码。不能上传或编辑任何歌曲 / 专辑 / 艺人，
+  也不能查看普通用户不可见的私有内容。
+
 | 记号 | 含义 |
 |---|---|
-| 公开 | 无需认证 |
+| 公开 | 无需认证（仍受 `allow_guest` 门禁约束） |
 | 登录 | 需要有效 access token |
-| 艺人所有者 | 艺人创建者本人，或 `root` / `admin` |
-| 专辑所有者 | 专辑创建者本人，或 `root` / `admin` |
-| 歌曲管理 | 歌曲所属专辑的所有者，或 `root` / `admin` |
+| 本人 | 账户本人（仅用于自己的歌单、收藏、历史、评论、资料等账号数据） |
+| 管理员 | `admin` 或 `root`；所有内容管理写操作只允许管理员 |
+| root | 仅 `role=root` 的账户 |
 
-**可见性**：`Album.is_public=true` 对所有人生效；私有专辑仅所有者与管理员可见。
-歌曲、评论、歌词、收藏、历史都继承所属专辑的可见性。
+**可见性**：`Album.is_public=true` 对所有人生效；私有专辑仅 `admin` / `root` 可见，
+普通用户与游客访问时统一返回 `404`。歌曲、歌词、评论、收藏、历史都继承所属专辑的可见性。
+艺人、专辑、歌曲之间没有所有者关系：普通用户不能修改它们，管理员管理所有内容。
 
 **游客门禁（`allow_guest`）**：`config.json` 的 `allow_guest` 默认 `true`，热加载。设为 `false` 后，
 除 `POST /api/v1/auth/login`、`/auth/register`、`/auth/refresh` 外的所有请求——包括下表标为
 「公开」的接口、`/media/*`、`/health`、`/docs` 以及未知路径——都要求有效
-`Authorization: Bearer <access_token>`，否则返回 `401`。`/media/*` 在门禁关闭时改用短期签名链接
-（`exp` + `sig`，见 §12.2）鉴权；签名过期或无效返回 `403`，缺签名但带有效 Bearer 仍可直连。
+`Authorization: Bearer <access_token>`，否则返回 `401`。`/media/*` 在门禁关闭时只接受短期签名链接
+（`exp` + `sig`，见 §12.2），不再接受仅凭 Bearer 直连；签名过期或无效返回 `403`，缺少签名返回 `401`。
 
 **跨域（CORS）**：默认不返回 `Access-Control-Allow-Origin`，浏览器跨域请求会被拒绝；只有
 `MUSIC_SERVER_CORS_ORIGINS`（逗号分隔）列出的 Origin 放行（`*` 表示全部放行）。
@@ -83,19 +99,22 @@
 
 ## 2. 账户 `/auth`、`/users`
 
-账户接口与上一版一致：
+账户接口：
 
 | 接口 | 方法 | 权限 | 说明 |
 |---|---|---|---|
-| `/auth/register` | POST | 公开 | `{username, password, nickname?}`；用户名为 3–32 位字母/数字/`_.-` |
+| `/auth/register` | POST | 公开 | `{username, password, nickname?}`；用户名为 3–32 位字母/数字/`_.-`；`allow_registration=false` 时返回 403，除非带 `root` 令牌（此时绕过开关） |
 | `/auth/login` | POST | 公开 | `{account, password}` |
 | `/auth/refresh` | POST | 公开 | `{refresh_token}`，返回新的令牌对 |
 | `/auth/logout` | POST | 登录 | `{refresh_token?}`；不传吊销全部 |
 | `/auth/logout-all` | POST | 登录 | 吊销全部刷新令牌 |
+| `/users` | GET | root | 分页列出账户；`page`、`page_size`、`q`（按用户名/昵称模糊查询）；按注册顺序升序 |
+| `/users/{uuid}` | GET | 公开 | 用户公开资料 |
+| `/users/{uuid}` | PATCH | root | `{role}`，仅可为 `user` 或 `admin`；目标为 root 账户返回 403 |
+| `/users/{uuid}` | DELETE | root | 物理删除账户；目标为 root 账户返回 403 |
 | `/users/me` | GET | 登录 | 本人资料 |
 | `/users/me` | PATCH | 登录 | `{nickname?, bio?, avatar_url?}`；显式传 `null` 可清空 bio/avatar |
 | `/users/me/password` | POST | 登录 | `{old_password, new_password}` |
-| `/users/{uuid}` | GET | 公开 | 用户公开资料 |
 
 登录/注册返回：
 
@@ -110,6 +129,63 @@
 
 `GET /users/me` 返回 `UserPublic` 字段并额外带 `last_login_at`（可为 `null`）。
 `POST /auth/logout` / `logout-all` 返回 `{revoked}`（吊销数量），`POST /users/me/password` 返回 `{changed: true}`。
+
+### 2.1 账户管理（仅 root）
+
+root 用于管理全部账户；`admin` 与 `user` 调用下列接口一律返回 `403`。
+
+**列出 / 查询账户**
+
+```
+GET /api/v1/users?page=1&page_size=20&q=alice
+```
+
+- `q` 可省略；非空时按 `username` 或 `nickname` 模糊匹配（不区分 ASCII 大小写）；
+- 结果按注册顺序（`id` 升序）分页，`data` 为 `Page<UserAdminOut>`。
+
+```json
+{
+  "id": "<uuid>", "username": "alice", "nickname": "爱丽丝",
+  "avatar_url": null, "bio": null, "role": "user",
+  "created_at": "2026-10-20T05:30:00",
+  "active": true, "last_login_at": "2026-12-22T03:00:00"
+}
+```
+
+`UserAdminOut` 在 `UserPublic` 字段基础上额外带 `active`（账号是否启用）与 `last_login_at`。
+
+**设置角色**
+
+```
+PATCH /api/v1/users/{uuid}
+Content-Type: application/json
+
+{ "role": "admin" }
+```
+
+- `role` 仅接受 `user` / `admin`，其它值返回 `422`（`body.role`）；
+- 不能修改 root 账户的角色（`403`）；目标不存在返回 `404`；
+- 返回更新后的 `UserAdminOut`。角色变更立即生效（每次请求都会按令牌里的 uuid 读取最新账户行），
+  无需目标重新登录。
+
+**删除账户**
+
+```
+DELETE /api/v1/users/{uuid}
+```
+
+- 物理删除，成功后返回 `{ "deleted": "<uuid>" }`；
+- 不能删除 root 账户（`403`）；目标不存在返回 `404`；
+- 删除后：该账户的刷新令牌、收藏、收藏列表、播放历史随外键级联删除；其发表的评论保留但作者显示为
+  「已注销用户」；上传的媒体文件保留；
+- 已签发的 access token 在过期前仍能通过签名校验，但 `load_user` 查不到用户后会按未登录处理（返回 `401`）。
+
+**创建账户**
+
+root 创建账户直接使用 `POST /api/v1/auth/register` 并带上 root 的 `Authorization: Bearer`：
+即使 `allow_registration=false` 也会放行；新账户默认 `role=user`，需要管理员权限时再调用
+`PATCH /api/v1/users/{uuid}` 设置为 `admin`。
+匿名或非 root 令牌调用 `/auth/register` 时仍严格受 `allow_registration` 约束。
 
 ---
 
@@ -127,21 +203,20 @@
 
 `album_count` 按 `album_artists` 关系统计该艺人参与的全部专辑，`track_count` 按 `track_artists`
 关系统计其参与的歌曲（含合作曲）。
-艺人详情额外包含 `owner_id`（uuid）与 `albums`（当前用户可见的专辑数组，同样含合作专辑）。
+艺人详情额外包含 `albums`（当前查看者可见的专辑数组，同样含合作专辑）；不再有 `owner_id`。
 
 ### 3.2 接口
 
 | 接口 | 方法 | 权限 | 说明 |
 |---|---|---|---|
 | `/artists` | GET | 公开 | 参数：`page`、`page_size`、`q`、`field=name\|bio`、`match=fuzzy\|exact\|contains`、`sort=name\|created_at\|albums` |
-| `/artists/mine` | GET | 登录 | 我创建的艺人 |
 | `/artists/{id}` | GET | 公开 | 详情 + 可见专辑（含合作专辑） |
 | `/artists/{id}/tracks` | GET | 公开 | 该艺人参与的歌曲，分页 `page`/`page_size`，`sort=release|title`（默认 `release`）；含合作曲 |
-| `/artists` | POST | 登录 | `{name, cover_url?, bio?}`；名称唯一，重名 409 |
-| `/artists/{id}` | PATCH | 艺人所有者 | 可改 `name` / `cover_url` / `bio`；显式 `null` 清空封面或简介 |
-| `/artists/{id}` | DELETE | 艺人所有者 | 级联删除专辑、歌曲、评论、收藏、历史与本地媒体文件 |
+| `/artists` | POST | 管理员 | `{name, cover_url?, bio?}`；名称唯一，重名 409 |
+| `/artists/{id}` | PATCH | 管理员 | 可改 `name` / `cover_url` / `bio`；显式 `null` 清空封面或简介 |
+| `/artists/{id}` | DELETE | 管理员 | 仍有专辑以该艺人为主艺人时返回 409；仅合作关联会被解除，不删除专辑 |
 
-`--admin-only-create` / `MUSIC_SERVER_ADMIN_ONLY_CREATE=1` 时，只有管理员可创建艺人。
+艺人名全局唯一，重复创建返回 409。艺人没有所有者，任何管理员都可以维护；普通用户只读。
 
 ---
 
@@ -168,15 +243,14 @@
 `album_type`：`album` 专辑 / `ep` EP / `single` 单曲 / `compilation` 合辑 / `ost` 原声。
 `score`：0–10。标签是唯一分类维度，客户端内置流派列表，后端不提供全表标签聚合接口。
 
-专辑详情额外包含 `owner_id`（uuid）与 `tracks`（歌曲数组）；`is_public` 已在专辑对象中。
+专辑详情额外包含 `tracks`（歌曲数组）；`is_public` 已在专辑对象中；不再有 `owner_id`。
 
 ### 4.2 列表与搜索
 
 | 接口 | 方法 | 权限 | 参数 |
 |---|---|---|---|
-| `/albums` | GET | 公开 | `page` `page_size` `q` `field=title\|description\|tag` `match=fuzzy\|exact\|contains` `sort` `artist_id` `tag` `year` `album_type` |
+| `/albums` | GET | 公开 | `page` `page_size` `q` `field=title\|description\|tag` `match=fuzzy\|exact\|contains` `sort` `artist_id` `tag` `year` `album_type`；管理员令牌包含私有专辑 |
 | `/albums/search` | GET | 公开 | 同上（与 `/albums` 等价） |
-| `/albums/mine` | GET | 登录 | `page` `page_size`；返回含私有专辑 |
 | `/albums/recommendations` | GET | 公开 | `limit` 1–50（默认 12）`seed` `exclude`（逗号分隔 ID） |
 
 `sort`：默认 `updated_at`；可选 `created_at` / `views` / `score` / `release` / `title`。
@@ -184,7 +258,8 @@
 其余按标签等字段的匹配率排序，最高匹配率低于 10% 的直接丢弃（见 §6 统一搜索）。
 `field` 把 `q` 限定到单个字段，`match` 决定比较方式（`exact`/`contains` 仍严格匹配）。
 `artist_id` 按 `album_artists` 过滤（主艺人与合作艺人都命中）；`tag`、`year`、`album_type` 为精确过滤。
-列表/搜索只返回公开专辑；私有专辑通过 `/albums/mine` 或详情（所有者）读取。
+列表/搜索默认只返回公开专辑；带 `admin` / `root` 令牌时同时返回私有专辑（用于管理）。
+私有专辑详情仅管理员可读，普通用户与游客返回 `404`。
 
 ```json
 { "items": [], "total": 9, "page": 1, "page_size": 20, "total_pages": 1 }
@@ -194,10 +269,10 @@
 
 | 接口 | 方法 | 权限 | 说明 |
 |---|---|---|---|
-| `/albums/{id}` | GET | 公开/所有者 | `count_view=false` 不增加播放量（管理端使用） |
-| `/albums` | POST | 登录 + 艺人所有者 | `{artist_id, title, cover_url?, description?, album_type?, release_date?, release_year?, score?, tags?, is_public?, artist_ids?}` |
-| `/albums/{id}` | PATCH | 专辑所有者 | 字段均可选；显式传 `null` 可清空简介/封面/评分/发行日期/标签；`artist_ids` 第一位为主艺人 |
-| `/albums/{id}` | DELETE | 专辑所有者 | 级联删除歌曲、评论、收藏、历史与本地媒体文件 |
+| `/albums/{id}` | GET | 公开（私有仅管理员） | `count_view=false` 不增加浏览量；同一 IP 对同一专辑 10 分钟内只计一次 |
+| `/albums` | POST | 管理员 | `{artist_id, title, cover_url?, description?, album_type?, release_date?, release_year?, score?, tags?, is_public?, artist_ids?}`；主艺人与合作艺人均可选择任意已存在艺人 |
+| `/albums/{id}` | PATCH | 管理员 | 字段均可选；显式传 `null` 可清空简介/封面/评分/发行日期/标签；`artist_ids` 第一位为主艺人 |
+| `/albums/{id}` | DELETE | 管理员 | 专辑下仍有歌曲时返回 409，需先删除歌曲；无歌曲时删除专辑及其标签、关联与本地封面 |
 
 `release_date` 存在时 `release_year` 自动取日期年份；显式传 `release_date: null` 且未传 `release_year` 时年份也清空。
 
@@ -210,14 +285,17 @@
 **2.3.0 已移除这段迁移程序**：数据库若还停留在 2.2.0 之前，请先运行一次 2.2.1 完成迁移，
 再升级到 2.3.0。
 
+艺人、专辑、歌曲是公共内容，没有所有者：普通用户只读，新增 / 修改 / 删除与上传均由
+`admin` / `root` 管理。歌曲、专辑、艺人之间的关联不要求由同一创建者建立，
+创建专辑、修改主艺人、添加或修改歌曲时可以选择任意已存在的艺人；艺人名称全局唯一，重名返回 409。
+
 `artist_ids` 是专辑的完整艺人列表（可选）：`artist_id` 仍是主艺人，传了 `artist_ids` 时会
-一并建立 `album_artists` 关联（主艺人自动补在首位）。上传歌曲时，歌曲的艺人会自动并入专辑艺人，
+一并建立 `album_artists` 关联（主艺人固定在首位）。上传歌曲时，歌曲的艺人会自动并入专辑艺人，
 所以合作曲的歌手也会出现在这张专辑的艺人列表里。
 
-`PATCH /albums/{id}` 对 `artist_ids` 采用**整体替换**语义：列表第一位写回 `artist_id`（主艺人），
+`artist_ids` 采用**整体替换**语义：列表第一位写回 `artist_id`（主艺人），
 其余按顺序写入 `album_artists`；不在列表里的旧关联会被移除（包括此前由合作曲自动并入的艺人），
-需要保留时请一并传上。`artist_ids: []` 返回 `422`。只传 `artist_id` 的方式仍然可用，
-但不会触碰 `album_artists`。
+需要保留时请一并传上。`artist_ids: []` 返回 `422`。
 
 ---
 
@@ -246,22 +324,22 @@
 `/tracks` 列表与 `/tracks/{id}` 返回 `TrackWithAlbum`：在歌曲对象上增加 `album`（含 `artist`）。
 `audio_url` 可以是 `/media/...` 或外部 `http(s)` 地址；创建后可通过
 `POST /tracks/{id}/audio` 更换音源，`PATCH` 不接受该字段。
-`duration_sec` 可为空；上传/换源时可由客户端提供，专辑所有者 / 管理员上报播放历史时才会用实际时长补齐（见 §10）。
+`duration_sec` 可为空；上传/换源时可由客户端提供，管理员上报播放历史时才会用实际时长补齐（见 §10）。
 `file_md5` 是服务器在保存音频时计算的文件指纹；用于跨歌单/重复导入去重。
 
 ### 5.2 接口
 
 | 接口 | 方法 | 权限 | 说明 |
 |---|---|---|---|
-| `/albums/{album_id}/tracks` | GET | 公开/所有者 | 按 `order_index` 升序返回 `TrackOut[]` |
-| `/albums/{album_id}/tracks` | POST | 专辑所有者 | `{title, audio_url?, duration_sec?, order_index?, artist_ids, tags?}`；`artist_ids` 至少一位 |
-| `/albums/{album_id}/tracks/upload` | POST | 专辑所有者 + 上传开关 | multipart：`file`、`title?`、`duration_sec?`、`order_index?`、`artist_ids`（必填，可重复）、`tags?`（顿号/逗号分隔） |
-| `/albums/{album_id}/tracks/reorder` | POST | 专辑所有者 | `{track_ids: [...]}`，必须包含该专辑全部歌曲 ID |
-| `/tracks` | GET | 公开/登录 | `q` `field=title\|tag` `match=fuzzy\|exact\|contains` `album_id` `artist_id` `md5` `sort=created_at\|title\|release`（默认 `created_at` 倒序）；登录后包含自己可见的私有专辑歌曲 |
-| `/tracks/{id}` | GET | 公开/所有者 | 含专辑与艺人 |
-| `/tracks/{id}` | PATCH | 歌曲管理 | `title`、`artist_ids`、`album_id`、`order_index`、`duration_sec`、`tags`；改歌手/换专辑一次完成，不删歌不重传 |
-| `/tracks/{id}/audio` | POST | 歌曲管理 + 上传开关 | multipart：`file`、`duration_sec?`；只换音频文件，歌曲 ID 与歌词等不变 |
-| `/tracks/{id}` | DELETE | 歌曲管理 | 级联删除评论/收藏/历史与本地音频文件，并压实顺序 |
+| `/albums/{album_id}/tracks` | GET | 公开 | 按 `order_index` 升序返回 `TrackOut[]` |
+| `/albums/{album_id}/tracks` | POST | 管理员 | `{title, audio_url?, duration_sec?, order_index?, artist_ids, tags?}`；`artist_ids` 至少一位 |
+| `/albums/{album_id}/tracks/upload` | POST | 管理员 | multipart：`file`、`title?`、`duration_sec?`、`order_index?`、`artist_ids`（必填，可重复）、`tags?`（顿号/逗号分隔） |
+| `/albums/{album_id}/tracks/reorder` | POST | 管理员 | `{track_ids: [...]}`，必须包含该专辑全部歌曲 ID |
+| `/tracks` | GET | 公开 | `q` `field=title\|tag` `match=fuzzy\|exact\|contains` `album_id` `artist_id` `md5` `sort=created_at\|title\|release`（默认 `created_at` 倒序）；管理员令牌包含私有专辑歌曲 |
+| `/tracks/{id}` | GET | 公开 | 含专辑与艺人；私有专辑歌曲仅管理员可见 |
+| `/tracks/{id}` | PATCH | 管理员 | `title`、`artist_ids`、`album_id`、`order_index`、`duration_sec`、`tags`；改歌手/换专辑一次完成，不删歌不重传 |
+| `/tracks/{id}/audio` | POST | 管理员 | multipart：`file`、`duration_sec?`；只换音频文件，歌曲 ID 与歌词等不变 |
+| `/tracks/{id}` | DELETE | 管理员 | 级联删除评论/收藏/历史与本地音频文件，并压实顺序 |
 
 **上传歌曲表单**：`/albums/{album_id}/tracks/upload` 的 `artist_ids` 必填（至少一位；重复字段或逗号分隔均可）；
 `title` 缺省取上传文件名（去扩展名），`duration_sec` 缺省为空；未知字段忽略。
@@ -273,8 +351,8 @@
 - `artist_ids`：整体替换该曲的参与艺人（至少一位，重复自动去重，任一项不存在返回 `400`）。
 - `tags`：整体替换该曲的标签；显式 `null` 或空数组清空。分隔符规则与专辑标签一致
   （`,` `，` `、` 空白均可，最多 20 个、每项 64 字符）。
-- `album_id`：换专辑。要求**同时是该曲所在专辑与目标专辑的所有者**（管理员不限），
-  否则 `403`；目标专辑不可见返回 `404`。换专辑后原专辑顺序自动压实，空专辑保留不删。
+- `album_id`：换专辑。仅管理员可操作；目标专辑不存在返回 `404`，私有专辑也可被管理员操作。
+  换专辑后原专辑顺序自动压实，空专辑保留不删。
 - `order_index`：在目标专辑内的新位置（0 起）。不传时，换专辑追加到末尾，不换则保持原位。
 - `duration_sec`：手动修正时长，显式 `null` 清空。
 - 只换专辑而不传 `artist_ids` 时，该曲原有艺人会并入新专辑的艺人集合，避免合作艺人丢失。
@@ -284,7 +362,7 @@
 `duration_sec` 可选），只替换 `audio_url`、`file_size`、`file_md5`、`duration_sec`，
 歌曲 ID、标题、艺人、顺序、歌词、评论、收藏与播放历史全部保持不变，响应同样是 `TrackWithAlbum`。
 
-- 权限与新建上传一致：歌曲管理权限 + `allow_user_audio_upload` 开关（管理员不受开关限制）。
+- 权限与新建上传一致：仅 `admin` / `root` 可以更换音源。
 - 格式、大小、文件头校验和 MD5 查重沿用上传接口；新音频与其它可见歌曲重复返回 `409`，
   与本曲当前文件相同则允许重传。
 - 不传 `duration_sec` 时清空时长（由播放历史上报补写）；传入时按新音频时长写入。
@@ -313,9 +391,8 @@ JSON 接口直接传数组。歌曲与艺人是独立关联表（`track_artists`
 历史歌曲若没有 `file_md5`，可运行一次 `python run.py --backfill-md5 --init-only` 补算。
 更换音源时同样按 MD5 查重，但排除该曲自身，因此重传同一个文件不会报 `409`。
 
-**上传开关**：运行时配置 `allow_user_audio_upload=false` 时，普通用户不能调用
-`/albums/{id}/tracks/upload`、`/tracks/{id}/audio` 或 `/files/upload?kind=audio`；`root` / `admin` 不受限。
-外部音频地址不受该开关限制，但只允许专辑所有者添加。
+**上传权限**：`/albums/{id}/tracks/upload`、`/tracks/{id}/audio` 与 `/files/upload?kind=audio|cover`
+仅 `admin` / `root` 可调用；普通用户只能上传自己的头像（`kind=avatar`）。外部音频地址同样只允许管理员添加。
 
 ---
 
@@ -411,9 +488,9 @@ GET /api/v1/search?q=番剧&scope=track&field=tag&match=contains   # 歌曲标�
 
 | 接口 | 方法 | 权限 | 说明 |
 |---|---|---|---|
-| `/tracks/{id}/lyrics` | GET | 公开/所有者 | `{track_id, lyrics, updated_at}`；无歌词时 `lyrics` 为空串（`updated_at` 为歌曲更新时间） |
-| `/tracks/{id}/lyrics` | PUT | 歌曲管理 | `{lyrics}`，非空且最多 200000 字符 / 10000 行；返回 `LyricsOut` |
-| `/tracks/{id}/lyrics` | DELETE | 歌曲管理 | 清空歌词，返回 `{deleted: true}` |
+| `/tracks/{id}/lyrics` | GET | 公开 | `{track_id, lyrics, updated_at}`；无歌词时 `lyrics` 为空串（`updated_at` 为歌曲更新时间） |
+| `/tracks/{id}/lyrics` | PUT | 管理员 | `{lyrics}`，非空且最多 200000 字符 / 10000 行；返回 `LyricsOut` |
+| `/tracks/{id}/lyrics` | DELETE | 管理员 | 清空歌词，返回 `{deleted: true}` |
 
 校验规则：
 - 每一条非空行必须包含 `[mm:ss]` / `[mm:ss.x]` / `[mm:ss.xx]` / `[mm:ss.xxx]` 时间戳（也接受毫秒用 `:` 分隔），
@@ -442,10 +519,10 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 
 | 接口 | 方法 | 权限 | 说明 |
 |---|---|---|---|
-| `/tracks/{id}/comments` | GET | 公开/所有者 | `page` `page_size` `sort=recommended|time` `seed`；回复随主楼返回 |
+| `/tracks/{id}/comments` | GET | 公开 | `page` `page_size` `sort=recommended|time` `seed`；回复随主楼返回 |
 | `/tracks/{id}/comments` | POST | 登录 | `{content, parent_id?}`；回复统一挂到主楼 |
-| `/comments/{id}` | DELETE | 作者 / 专辑所有者 / 管理员 | 删主楼会级联删除回复 |
-| `/tracks/{id}/comments` | DELETE | 歌曲管理 | 清空该歌曲全部评论，返回 `{deleted: n}` |
+| `/comments/{id}` | DELETE | 作者 / 管理员 | 删主楼会级联删除回复 |
+| `/tracks/{id}/comments` | DELETE | 管理员 | 清空该歌曲全部评论，返回 `{deleted: n}` |
 
 `recommended` 没有推荐算法：主楼 ID 按 `seed` 随机打乱后分页；同一次刷新翻页需复用同一个 `seed`。
 `content` 去首尾空白后 1–1000 字符（超限 422）；`DELETE /comments/{id}` 返回 `{deleted: id}`，
@@ -511,7 +588,7 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 | `/history` | DELETE | 清空全部历史 |
 
 `completed` 不传时，时长 >0 且进度 ≥95% 自动标记完成；`duration_sec` 取本次与历史记录中的较大值。
-只有专辑所有者 / 管理员上报且歌曲时长为空时，才会把本次 `duration_sec`（上限 24 小时）补写进
+只有管理员上报且歌曲时长为空时，才会把本次 `duration_sec`（上限 24 小时）补写进
 `Track.duration_sec`。私有专辑中的历史不会出现在其他人的历史列表。
 
 ---
@@ -520,7 +597,7 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 
 ### 11.1 上传
 
-`POST /files/upload` · 登录 · `multipart/form-data`
+`POST /files/upload` · 登录（`avatar`）/ 管理员（`cover`、`audio`）· `multipart/form-data`
 
 | 参数 | 位置 | 说明 |
 |---|---|---|
@@ -531,7 +608,7 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 - 图片 `jpg/jpeg/png/webp/gif/bmp`，≤10MB；
 - 音频 `mp3/flac/wav/m4a/aac/ogg/opus`，≤1GB；
 - 随机 UUID 文件名，按类型分目录存储；
-- `kind=audio` 受 `allow_user_audio_upload` 开关限制。
+- `kind=avatar` 所有登录用户可上传（用于自己的头像）；`kind=cover`（默认）与 `kind=audio` 仅 `admin` / `root` 可上传。
 
 ```json
 { "url": "/media/audio/9f2c....wav", "filename": "9f2c....wav",
@@ -562,7 +639,7 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 
 ```json
 { "code": 0, "message": "ok",
-  "data": { "status": "running", "version": "2.11.0", "debug": false,
+  "data": { "status": "running", "version": "2.13.0", "debug": false,
             "stats": { "artists": 6, "albums": 8, "tracks": 39, "users": 1 } } }
 ```
 
@@ -591,10 +668,10 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 封面、头像、音频文件。支持 `Range` 请求（`206 Partial Content`），音频可拖动/断点续传。
 越界 `Range` 返回 `416`，带 `Content-Range: bytes */总长` 和统一信封的 JSON body。
 
-- `allow_guest=true` 时媒体公开，不校验 `exp` / `sig`。
+- `allow_guest=true` 时媒体仍需通过资源可见性校验：音频与专辑封面跟随所属专辑（私有专辑
+  对无权限者返回 `404`），艺人封面与用户头像公开，尚未挂到内容上的上传文件仅上传者与管理员可见。
 - `allow_guest=false` 时媒体只接受带 `exp` / `sig` 的短期签名链接：`exp` 过期返回 `403`，
-  签名不匹配返回 `403`；不再接受 `?token=<access_token>`。缺少 `exp` / `sig` 时，
-  若带有效 `Authorization: Bearer` 仍放行，否则返回 `401`。
+  签名不匹配返回 `403`；不再接受仅凭 `Authorization: Bearer` 直连，缺少 `exp` / `sig` 返回 `401`。
 - `sig` 是对「路径 + 过期时间」的 HMAC-SHA256（密钥来自 `MUSIC_SERVER_SECRET_KEY` 或 `data/secret.key`），
   绑定路径与 `exp`，不能跨文件复用。
 
@@ -602,12 +679,13 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 
 | 接口 | 方法 | 权限 | body | 有效期 |
 |---|---|---|---|---|
-| `/tracks/{id}/audio-link` | POST | 按全局门禁（`allow_guest=true` 可匿名） | 无 | 歌曲 `duration_sec` 向上取整 + 5 分钟；时长缺失或 ≤0 时为 600 秒 |
-| `/media/link` | POST | 按全局门禁（`allow_guest=true` 可匿名） | `{"path": "/media/..."}` | 固定 600 秒（10 分钟） |
+| `/tracks/{id}/audio-link` | POST | 按全局门禁 + 歌曲可见性（遵循所属专辑公开/私有规则） | 无 | 歌曲 `duration_sec` 向上取整 + 5 分钟；时长缺失或 ≤0 时为 600 秒 |
+| `/media/link` | POST | 按全局门禁 + 媒体资源可见性 | `{"path": "/media/..."}` | 固定 600 秒（10 分钟） |
 
-- `audio-link`：歌曲不存在或 `audio_url` 为空返回 `404`（`音频不存在`）；`audio_url` 为外部 `http(s)`
-  地址时原样返回（`expires_in: 0`），不经过本服务签名。
-- `media/link`：`path` 必须是以 `/media/` 开头的相对路径，且不得包含 `..`、`?`、`#`，否则返回 `422`（`body.path`）。
+- `audio-link`：歌曲不存在、所属专辑不可见或 `audio_url` 为空返回 `404`；`audio_url` 为外部 `http(s)`
+  地址时原样返回（`expires_in: 0`），不经过本服务签名。私有专辑中的歌曲对无权限者与不存在一致。
+- `media/link`：`path` 必须是以 `/media/` 开头的相对路径，且不得包含 `..`、`?`、`#`，否则返回 `422`（`body.path`）；
+  路径对应资源不可见或不存在返回 `404`。
 - 两者成功响应：
 
 ```json
@@ -630,8 +708,8 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 | 模型 | 关键字段 |
 |---|---|
 | User | `id`（内部自增主键）`uuid`（对外 API 的 `id`）`username` `nickname` `avatar_url` `bio` `role`(user/admin/root) `is_active` `last_login_at` `last_login_ip` |
-| Artist | `id` `name`(唯一) `cover_url` `bio` `owner_id` |
-| Album | `id` `artist_id` `title` `cover_url` `description`(简介，酷狗导入默认 `kugouid<ID>`) `album_type` `release_date` `release_year` `score` `owner_id` `view_count` `is_public`；标签在 `album_tags` |
+| Artist | `id` `name`(唯一) `cover_url` `bio` |
+| Album | `id` `artist_id` `title` `cover_url` `description`(简介，酷狗导入默认 `kugouid<ID>`) `album_type` `release_date` `release_year` `score` `view_count` `is_public`；标签在 `album_tags` |
 | Track | `id` `album_id` `title` `order_index` `audio_url` `file_size` `file_md5` `duration_sec` `lyrics`(LRC)；标签在 `track_tags` |
 | TrackArtist | `id` `track_id` `artist_id` `position`（`track_id + artist_id` 唯一）；歌曲的参与艺人 |
 | AlbumArtist | `id` `album_id` `artist_id` `position`（`album_id + artist_id` 唯一）；专辑的参与艺人 |
@@ -654,21 +732,26 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 - 数据库为全新 SQLite（`data/music.db`），不读取旧 Python 库；媒体目录仍为
   `data/media/{covers,avatars,audio}`。
 - 首次启动创建 root 超级管理员，随机密码写入 `data/root_password.txt` 并打印到终端；
-  root 不受登录来源限制，建议另建 `admin` 账户日常使用。
+  root 不受登录来源限制，建议另建 `admin` 账户日常使用；账户管理接口仅 root 可用，
+  管理员只负责内容管理并同样受配置文件开关约束。
 - 多艺人：`track_artists` / `album_artists` 是唯一事实来源；新建专辑会把主艺人写入
   `album_artists`，上传歌曲时合作艺人会自动并入专辑艺人。
 - 配置文件 `config.json`（二进制所在目录，可用 `--base-dir` 覆盖）：
   ```json
   {
     "allow_registration": true,
-    "allow_user_audio_upload": true,
     "allow_guest": true,
     "backend_port": 8000,
     "host": "127.0.0.1",
     "host_ipv6": "::1"
   }
   ```
-  - 业务开关（`allow_*`）修改后立即生效；
+  - 业务开关（`allow_registration`、`allow_guest`）修改后立即生效；`admin` 与 `user` 一样受
+    `allow_registration` 约束，只有 `root`（带 root 令牌调用 `/auth/register`）可越过；
+    旧版配置中的 `allow_user_audio_upload`、`admin_only_create` 已废弃并会在启动时清理；
+  - 内容管理（艺人 / 专辑 / 歌曲 / 上传 / 换源 / 歌词）固定只允许 `admin` 与 `root`，不再有
+    “普通用户上传音频”开关；
+  - `allow_guest` 没有角色豁免：`root` 也需要携带有效令牌，区别只是 root 本身就拥有可用令牌；
   - `allow_guest=false`：除 `/api/v1/auth/login`、`/register`、`/refresh` 外全部请求要求
     `Authorization: Bearer <token>`，包括 `/media/*`、`/health`、`/docs`；未带令牌返回 401。
     `/media/*` 只接受带 `exp`/`sig` 的短期签名链接，由 `POST /api/v1/tracks/{id}/audio-link`
@@ -684,5 +767,5 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
     任一地址为空字符串则关闭对应地址族，但不能两个都空；
   - 缺键时按默认值补写回文件，已有值不动。
 - 环境变量：`MUSIC_SERVER_HOST`、`MUSIC_SERVER_HOST_IPV6`、`MUSIC_SERVER_PORT`、`MUSIC_SERVER_SECRET_KEY`、
-  `MUSIC_SERVER_ADMIN_ONLY_CREATE`、`MUSIC_SERVER_CORS_ORIGINS`、`MUSIC_SERVER_DEBUG`、
+  `MUSIC_SERVER_CORS_ORIGINS`、`MUSIC_SERVER_DEBUG`、
   `MUSIC_SERVER_DATA_DIR`、`MUSIC_SERVER_ENABLE_DOCS`。

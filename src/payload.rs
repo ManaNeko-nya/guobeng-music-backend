@@ -197,6 +197,11 @@ pub struct ProfileUpdateRequest {
     pub avatar_url: Option<Option<String>>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UserRoleUpdate {
+    pub role: String,
+}
+
 // ------------------------------- 艺人 -------------------------------
 
 #[derive(Debug, Deserialize)]

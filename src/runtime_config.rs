@@ -18,7 +18,6 @@ const REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Debug, Clone, Copy)]
 pub struct Flags {
     pub allow_registration: bool,
-    pub allow_user_audio_upload: bool,
     /// 关闭后除登录/注册/刷新外，所有请求（含媒体、/health、/docs）都要求令牌。
     pub allow_guest: bool,
 }
@@ -27,7 +26,6 @@ impl Default for Flags {
     fn default() -> Self {
         Self {
             allow_registration: true,
-            allow_user_audio_upload: true,
             allow_guest: true,
         }
     }
@@ -112,7 +110,6 @@ fn parse_flags(map: &serde_json::Map<String, Value>) -> Flags {
     let mut flags = Flags::default();
     for (key, target) in [
         ("allow_registration", &mut flags.allow_registration),
-        ("allow_user_audio_upload", &mut flags.allow_user_audio_upload),
         ("allow_guest", &mut flags.allow_guest),
     ] {
         match map.get(key) {

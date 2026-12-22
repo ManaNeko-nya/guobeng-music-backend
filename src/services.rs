@@ -8,7 +8,6 @@ use crate::error::{ApiResult, AppError};
 use crate::models::{AlbumRow, ArtistRow, TrackRow};
 use crate::repo;
 use crate::sqlutil::placeholders;
-use crate::state::AppState;
 use crate::timeutil::now_text;
 
 // ------------------------------ 可见性 ------------------------------
@@ -25,12 +24,10 @@ pub fn like_pattern(keyword: &str) -> String {
     format!("%{}%", escape_like(keyword))
 }
 
-/// (viewer_id, is_admin)；匿名用 -1，任何 owner_id 都不会等于它。
-pub fn viewer_params(user: Option<&crate::models::UserRow>) -> (i64, i64) {
-    match user {
-        Some(user) => (user.id, if user.is_admin() { 1 } else { 0 }),
-        None => (-1, 0),
-    }
+/// SQL 里表示当前查看者是否为管理员/root：1 可见全部私有内容，0 只看公开内容。
+pub fn admin_flag(user: Option<&crate::models::UserRow>) -> i64 {
+    user.map(|user| if user.is_admin() { 1 } else { 0 })
+        .unwrap_or(0)
 }
 
 pub struct Clause {
@@ -39,36 +36,31 @@ pub struct Clause {
 }
 
 pub fn visible_album_clause(alias: &str, user: Option<&crate::models::UserRow>) -> Clause {
-    let (id, admin) = viewer_params(user);
     Clause {
-        sql: format!("({alias}.is_public = 1 OR {alias}.owner_id = ? OR ? = 1)"),
-        binds: vec![id, admin],
+        sql: format!("({alias}.is_public = 1 OR ? = 1)"),
+        binds: vec![admin_flag(user)],
     }
 }
 
-/// 任意 tracks.id 表达式所属专辑的可见性；参数顺序 (viewer_id, is_admin)。
+/// 任意 tracks.id 表达式所属专辑的可见性；参数为 admin_flag。
 pub fn visible_album_of_track_sql(track_expr: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM tracks vt JOIN albums va ON va.id = vt.album_id
-                 WHERE vt.id = {track_expr} AND (va.is_public = 1 OR va.owner_id = ? OR ? = 1))"
+                 WHERE vt.id = {track_expr} AND (va.is_public = 1 OR ? = 1))"
     )
 }
 
 pub fn visible_track_clause(alias: &str, user: Option<&crate::models::UserRow>) -> Clause {
-    let (id, admin) = viewer_params(user);
     Clause {
         sql: format!(
-            "{alias}.album_id IN (SELECT va.id FROM albums va WHERE va.is_public = 1 OR va.owner_id = ? OR ? = 1)"
+            "{alias}.album_id IN (SELECT va.id FROM albums va WHERE va.is_public = 1 OR ? = 1)"
         ),
-        binds: vec![id, admin],
+        binds: vec![admin_flag(user)],
     }
 }
 
 pub fn album_visible(album: &AlbumRow, user: Option<&crate::models::UserRow>) -> bool {
-    album.public()
-        || user
-            .map(|user| user.is_admin() || album.owner_id == Some(user.id))
-            .unwrap_or(false)
+    album.public() || user.map(|user| user.is_admin()).unwrap_or(false)
 }
 
 pub async fn visible_album(
@@ -93,8 +85,68 @@ pub async fn visible_track(
     let track = repo::fetch_track(db, track_id)
         .await?
         .ok_or_else(|| AppError::not_found("歌曲不存在"))?;
-    let album = visible_album(db, track.album_id, user).await?;
+    let album = repo::fetch_album(db, track.album_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("歌曲不存在"))?;
+    if !album_visible(&album, user) {
+        return Err(AppError::not_found("歌曲不存在"));
+    }
     Ok((track, album))
+}
+
+/// 媒体路径对当前查看者是否可见：音频按所属专辑可见性，专辑封面按专辑可见性，
+/// 艺人封面与用户头像公开；尚未挂到内容上的上传文件仅上传者本人与管理员可见。
+pub async fn visible_media_path(
+    db: &SqlitePool,
+    url: &str,
+    user: Option<&crate::models::UserRow>,
+) -> ApiResult<bool> {
+    if !url.starts_with("/media/") {
+        return Ok(false);
+    }
+    let admin = admin_flag(user);
+    let viewer_id = user.map(|user| user.id).unwrap_or(-1);
+    let audio: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM tracks t JOIN albums a ON a.id = t.album_id
+         WHERE t.audio_url = ? AND (a.is_public = 1 OR ? = 1) LIMIT 1",
+    )
+    .bind(url)
+    .bind(admin)
+    .fetch_optional(db)
+    .await?;
+    if audio.is_some() {
+        return Ok(true);
+    }
+    let cover: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM albums a
+         WHERE a.cover_url = ? AND (a.is_public = 1 OR ? = 1) LIMIT 1",
+    )
+    .bind(url)
+    .bind(admin)
+    .fetch_optional(db)
+    .await?;
+    if cover.is_some() {
+        return Ok(true);
+    }
+    let public: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM artists WHERE cover_url = ?
+         UNION ALL
+         SELECT 1 FROM users WHERE avatar_url = ?
+         LIMIT 1",
+    )
+    .bind(url)
+    .bind(url)
+    .fetch_optional(db)
+    .await?;
+    if public.is_some() {
+        return Ok(true);
+    }
+    let uploader: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT uploader_id FROM media_files WHERE url = ?")
+            .bind(url)
+            .fetch_optional(db)
+            .await?;
+    Ok(matches!(uploader.flatten(), Some(owner) if admin == 1 || owner == viewer_id))
 }
 
 pub async fn artist_or_404(db: &SqlitePool, artist_id: i64) -> ApiResult<ArtistRow> {
@@ -105,47 +157,20 @@ pub async fn artist_or_404(db: &SqlitePool, artist_id: i64) -> ApiResult<ArtistR
 
 // ------------------------------ 权限 ------------------------------
 
-pub fn require_owner_or_admin(
-    user: &crate::models::UserRow,
-    owner_id: Option<i64>,
-) -> ApiResult<()> {
+/// 内容管理（艺人 / 专辑 / 歌曲 / 上传 / 歌词）仅 admin 与 root 可执行。
+pub fn require_admin(user: &crate::models::UserRow) -> ApiResult<()> {
     if user.is_admin() {
         return Ok(());
     }
-    if owner_id.is_none() || owner_id != Some(user.id) {
-        return Err(AppError::forbidden("只能操作自己创建的内容"));
-    }
-    Ok(())
+    Err(AppError::forbidden("仅管理员可以执行该操作"))
 }
 
-pub fn require_album_owner(
-    user: &crate::models::UserRow,
-    album: &AlbumRow,
-) -> ApiResult<()> {
-    require_owner_or_admin(user, album.owner_id)
-}
-
-pub fn require_track_manager(user: &crate::models::UserRow, album: &AlbumRow) -> ApiResult<()> {
-    require_album_owner(user, album)
-}
-
-/// 作者本人、专辑创建者、管理员可删除用户产生的内容。
-pub fn can_manage_authored_content(
-    user: &crate::models::UserRow,
-    author_id: Option<i64>,
-    album_owner_id: Option<i64>,
-) -> bool {
-    user.is_admin() || author_id == Some(user.id) || album_owner_id == Some(user.id)
-}
-
-pub fn require_audio_upload_permission(state: &AppState, user: &crate::models::UserRow) -> ApiResult<()> {
-    if user.is_admin() {
+/// 仅 root 可执行：账户管理。
+pub fn require_root(user: &crate::models::UserRow) -> ApiResult<()> {
+    if user.is_root() {
         return Ok(());
     }
-    if !state.runtime.get().allow_user_audio_upload {
-        return Err(AppError::forbidden("当前站点已关闭普通用户上传音频"));
-    }
-    Ok(())
+    Err(AppError::forbidden("仅 root 可以执行该操作"))
 }
 
 // --------------------------- 艺人关联 ---------------------------
@@ -233,9 +258,8 @@ pub async fn sync_album_artists(
     artist_ids: &[i64],
 ) -> ApiResult<()> {
     let mut ordered = dedup_ids(artist_ids);
-    if !ordered.contains(&main_artist_id) {
-        ordered.insert(0, main_artist_id);
-    }
+    ordered.retain(|id| *id != main_artist_id);
+    ordered.insert(0, main_artist_id);
     assert_artists_exist(&mut *exec, &ordered).await?;
     sync_join_rows(&mut *exec, "album_artists", "album_id", album_id, &ordered).await?;
     Ok(())
@@ -405,21 +429,3 @@ pub async fn set_track_tags(
     set_tags(exec, "track_tags", "track_id", track_id, names).await
 }
 
-/// 删除专辑时需要清理的本地文件：封面 + 每首歌的音频。
-pub async fn album_media_urls(db: &SqlitePool, album: &AlbumRow) -> Vec<String> {
-    let mut urls = Vec::new();
-    if let Some(cover) = &album.cover_url {
-        urls.push(cover.clone());
-    }
-    match sqlx::query_scalar::<_, Option<String>>(
-        "SELECT audio_url FROM tracks WHERE album_id = ?",
-    )
-    .bind(album.id)
-    .fetch_all(db)
-    .await
-    {
-        Ok(rows) => urls.extend(rows.into_iter().flatten()),
-        Err(err) => tracing::error!("读取专辑音频地址失败：{err}"),
-    }
-    urls
-}
