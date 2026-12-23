@@ -3,6 +3,24 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，
 版本号使用 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.14.0] - 2026-12-23
+
+### Added
+
+- 新增媒体空引用清理接口（仅 `admin` / `root`）：
+  - `GET /api/v1/media/orphans`：扫描磁盘与 `media_files` 表，列出无内容引用的媒体资源
+    （含 `url`、`kind`、`size`、`exists`、`registered`）及被引用但文件缺失的 `dangling` 路径；
+  - `DELETE /api/v1/media/orphans`：清理前一步列出的资源，删除磁盘文件与 `media_files` 登记行，
+    返回 `deleted_files`、`deleted_records`、`freed_bytes` 与失败项 `failed`。
+
+### Changed
+
+- 删除媒体文件前检查是否仍被用户头像、艺人/专辑封面或歌曲音频引用：仍被引用的共享文件保留，
+  替换封面、头像或音源时不再误删其它内容正在使用的文件。
+- 删除账户时一并清理其头像文件。
+- 启动时不再从 `config.json` 删除旧键 `allow_user_audio_upload`、`admin_only_create`：
+  程序只忽略它们，不改写用户配置文件中的既有内容。
+
 ## [2.13.0] - 2026-12-22
 
 ### Changed
@@ -20,7 +38,7 @@
 ### Removed
 
 - 移除 `allow_user_audio_upload` 配置项；移除 `--admin-only-create`、`MUSIC_SERVER_ADMIN_ONLY_CREATE`
-  及对应配置。旧 `config.json` 中残留的这两个键在启动时自动清理。
+  及对应配置。旧 `config.json` 中残留的这两个键不再读取，也不必手工删除。
 - 移除 `allow_user_audio_upload` 与 `admin_only_create` 相关的返回字段与环境变量说明。
 
 ## [2.12.0] - 2026-12-22

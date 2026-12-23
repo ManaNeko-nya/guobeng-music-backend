@@ -97,6 +97,7 @@ REST 契约。前端只需要面对 JSON 与静态媒体，不需要关心数据
 - `/health` 健康检查：公开只返回运行状态；管理员或调试模式下附带版本与曲库规模
 - `/docs` 提供契约入口；完整接口契约见 [`docs/API.md`](docs/API.md)
 - 浏览器跨域默认拒绝，通过 `MUSIC_SERVER_CORS_ORIGINS` 配置白名单
+- 媒体资源一致性：管理员可通过 `/api/v1/media/orphans` 检测并清理无内容引用的媒体文件
 
 ## 使用
 
@@ -149,7 +150,7 @@ docker run -d --name guobeng-music \
 
 - `allow_registration`：是否允许注册。关闭后匿名注册返回 403，但 root 仍可携带令牌调用注册接口创建账户
 - `allow_guest`：是否允许游客访问。关闭后除登录 / 注册 / 刷新外全部接口要求令牌
-- 旧配置中已废弃的 `allow_user_audio_upload`、`admin_only_create` 会在启动时自动清理
+- 旧配置中遗留的 `allow_user_audio_upload`、`admin_only_create` 已不再生效，程序只忽略它们，不会删除配置文件里的既有键
 - 两个开关修改后立即生效；`backend_port`、`host`、`host_ipv6` 仅在启动时读取，改完需要重启
 - `host` 只接受 IPv4 地址，`host_ipv6` 只接受 IPv6 地址；任一为空字符串可关闭对应地址族，但不能同时为空
 

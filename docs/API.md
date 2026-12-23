@@ -1,6 +1,6 @@
 # Guobeng Music Server API 文档
 
-> 版本：2.13.0 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
+> 版本：2.14.0 · 基础路径 `/api/v1` · 接口说明页：`http://<backend>/docs`
 >
 > 音乐库层级：**艺人 Artist → 专辑 Album → 歌曲 Track**；歌词以 LRC 文本保存在歌曲上。
 > 前端服务只通过本文档的 JSON API 访问后端；安卓端同样直接调用这些接口。
@@ -35,7 +35,7 @@
 | 200 | 成功 | 查询、更新、删除 |
 | 400 | 参数业务校验失败 | 密码强度不足、歌词格式错误、空标题 |
 | 401 | 未登录 / 令牌失效 | 缺少或过期 token；`allow_guest=false` 时访问任意非登录接口 |
-| 403 | 无权限 | 普通用户调用内容管理接口（艺人/专辑/歌曲/上传/歌词）、账户管理接口非 root 调用、媒体签名链接过期或无效 |
+| 403 | 无权限 | 普通用户调用内容管理接口（艺人/专辑/歌曲/上传/歌词/媒体清理）、账户管理接口非 root 调用、媒体签名链接过期或无效 |
 | 404 | 资源不存在或不可见 | 私有专辑对普通用户与游客表现为不存在 |
 | 409 | 资源冲突 | 用户名/艺人名重复、专辑下仍有歌曲、艺人仍是专辑主艺人、重复收藏、列表重名、音频 MD5 重复 |
 | 416 | 请求范围不可满足 | 媒体 `Range` 越界（带 `Content-Range: bytes */总长`） |
@@ -639,7 +639,7 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 
 ```json
 { "code": 0, "message": "ok",
-  "data": { "status": "running", "version": "2.13.0", "debug": false,
+  "data": { "status": "running", "version": "2.14.0", "debug": false,
             "stats": { "artists": 6, "albums": 8, "tracks": 39, "users": 1 } } }
 ```
 
@@ -694,7 +694,46 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
 
 链接过期后客户端需重新调用对应接口换取；`allow_guest=false` 时这两个接口本身也要 Bearer 令牌。
 
-### 12.3 接口说明页
+### 12.3 媒体资源清理（仅管理员）
+
+`/media/orphans` 检测并清理没有内容引用的媒体资源（磁盘文件与 `media_files` 登记行）。
+被内容引用的媒体指被以下任一字段使用的 `/media/...` 路径：`users.avatar_url`、`artists.cover_url`、
+`albums.cover_url`、`tracks.audio_url`。
+
+| 接口 | 方法 | 权限 | 说明 |
+|---|---|---|---|
+| `/media/orphans` | GET | 管理员 | 扫描并返回空引用资源列表，不修改任何文件 |
+| `/media/orphans` | DELETE | 管理员 | 删除全部空引用资源，返回清理结果 |
+
+`GET /media/orphans` 响应：
+
+```json
+{
+  "items": [
+    { "url": "/media/covers/ab12.jpg", "kind": "cover", "size": 12345, "exists": true, "registered": true },
+    { "url": "/media/avatars/cd34.png", "kind": "avatar", "size": 0, "exists": false, "registered": true }
+  ],
+  "total": 2,
+  "total_size": 12345,
+  "dangling": ["/media/audio/missing.mp3"]
+}
+```
+
+- `exists`：磁盘上是否存在该文件；`registered`：`media_files` 表中是否有登记行；
+- 磁盘存在但无任何内容引用，或登记行指向无引用 / 缺失文件，都归入 `items`；
+- `total_size` 为 `items` 中实际存在文件的大小总和；
+- `dangling` 为被内容引用但磁盘文件缺失的路径，仅报告，不参与清理。
+
+`DELETE /media/orphans` 响应：
+
+```json
+{ "deleted_files": 1, "deleted_records": 1, "freed_bytes": 12345, "failed": [] }
+```
+
+- 只删除无内容引用的文件与登记行；`failed` 中为清理失败的 `{ "url", "message" }`；
+- 替换封面 / 头像 / 音源或删除内容时，旧文件也仅在没有任何内容引用时才会被删除（共享资源保留）。
+
+### 12.4 接口说明页
 
 `GET /docs` · **根路径** · `text/html; charset=utf-8`
 
@@ -748,7 +787,7 @@ App 可直接解析原始 LRC；歌词面板按时间高亮。后端不提供第
   ```
   - 业务开关（`allow_registration`、`allow_guest`）修改后立即生效；`admin` 与 `user` 一样受
     `allow_registration` 约束，只有 `root`（带 root 令牌调用 `/auth/register`）可越过；
-    旧版配置中的 `allow_user_audio_upload`、`admin_only_create` 已废弃并会在启动时清理；
+    旧版配置中的 `allow_user_audio_upload`、`admin_only_create` 已废弃，程序不读取也不修改这两项；
   - 内容管理（艺人 / 专辑 / 歌曲 / 上传 / 换源 / 歌词）固定只允许 `admin` 与 `root`，不再有
     “普通用户上传音频”开关；
   - `allow_guest` 没有角色豁免：`root` 也需要携带有效令牌，区别只是 root 本身就拥有可用令牌；

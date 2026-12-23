@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 
 pub const APP_NAME: &str = "Guobeng Music Server";
 pub const API_PREFIX: &str = "/api/v1";
-pub const API_VERSION: &str = "2.13.0";
+pub const API_VERSION: &str = "2.14.0";
 
 pub const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 pub const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus"];
@@ -296,9 +296,6 @@ pub fn ensure_config(base_dir: &Path) {
         if !map.contains_key(key) {
             map.insert(key.to_string(), Value::Bool(true));
         }
-    }
-    for removed in ["allow_user_audio_upload", "admin_only_create"] {
-        map.remove(removed);
     }
     if !map.contains_key("backend_port") {
         map.insert("backend_port".to_string(), Value::from(DEFAULT_PORT));

@@ -252,12 +252,14 @@ async fn delete_user(
     if target.is_root() {
         return Err(AppError::forbidden("不能删除 root 账户"));
     }
+    let avatar = target.avatar_url.clone();
     let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(target.id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    delete_media_file(&state.settings, &state.db, avatar.as_ref(), &actor, false).await;
     tracing::info!(
         "删除用户 uuid={} username={} by={}",
         target.uuid,

@@ -108,6 +108,7 @@ database is shaped or where files live.
   library stats
 - `/docs` serves the contract entry point; the full contract lives in [`docs/API.md`](docs/API.md)
 - Browser cross-origin calls are denied by default; configure allowed Origins with `MUSIC_SERVER_CORS_ORIGINS`
+- Media hygiene: admins can detect and clean unreferenced media files through `/api/v1/media/orphans`
 
 ## Usage
 
@@ -162,7 +163,7 @@ The image listens on `0.0.0.0:8000` and `[::]:8000`, keeping configuration and d
   can still call the register endpoint with its token to create accounts
 - `allow_guest`: whether guests may access the API. When disabled, every endpoint except login / register / refresh
   requires a token
-- Deprecated keys `allow_user_audio_upload` and `admin_only_create` in old configurations are cleaned up on startup
+- Legacy keys `allow_user_audio_upload` and `admin_only_create` have no effect; they are ignored and left untouched in the file
 - Both switches take effect immediately; `backend_port`, `host` and `host_ipv6` are read at startup only
 - `host` accepts an IPv4 address and `host_ipv6` an IPv6 address; an empty string disables that address family, but
   not both

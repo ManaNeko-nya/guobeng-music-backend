@@ -303,3 +303,34 @@ pub fn history_out(row: &crate::models::HistoryRow, track: Option<TrackWithAlbum
         track,
     }
 }
+
+#[derive(Debug, Serialize)]
+pub struct MediaOrphan {
+    pub url: String,
+    pub kind: String,
+    pub size: i64,
+    pub exists: bool,
+    pub registered: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MediaOrphanScan {
+    pub items: Vec<MediaOrphan>,
+    pub total: i64,
+    pub total_size: i64,
+    pub dangling: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MediaCleanupFailure {
+    pub url: String,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MediaCleanupOut {
+    pub deleted_files: i64,
+    pub deleted_records: i64,
+    pub freed_bytes: i64,
+    pub failed: Vec<MediaCleanupFailure>,
+}

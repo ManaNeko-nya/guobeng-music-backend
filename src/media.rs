@@ -1,5 +1,6 @@
 //! 上传落盘与媒体文件管理：扩展名白名单、文件头校验、随机文件名、归属校验。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use axum::extract::multipart::Field;
@@ -11,6 +12,7 @@ use sqlx::sqlite::{SqliteConnection, SqlitePool};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
+use crate::dto::{MediaCleanupFailure, MediaCleanupOut, MediaOrphan, MediaOrphanScan};
 use crate::error::{ApiResult, AppError};
 use crate::models::UserRow;
 use crate::settings::{
@@ -231,8 +233,65 @@ pub async fn register_upload(
     Ok(())
 }
 
+/// 媒体 URL 是否仍被用户头像、艺人封面、专辑封面或歌曲音频引用。
+pub async fn media_referenced(pool: &SqlitePool, url: &str) -> Result<bool, sqlx::Error> {
+    let found: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE avatar_url = ?)
+             OR EXISTS(SELECT 1 FROM artists WHERE cover_url = ?)
+             OR EXISTS(SELECT 1 FROM albums WHERE cover_url = ?)
+             OR EXISTS(SELECT 1 FROM tracks WHERE audio_url = ?)",
+    )
+    .bind(url)
+    .bind(url)
+    .bind(url)
+    .bind(url)
+    .fetch_one(pool)
+    .await?;
+    Ok(found != 0)
+}
+
+struct PurgeOutcome {
+    file_deleted: bool,
+    freed_bytes: i64,
+    record_deleted: bool,
+}
+
+/// 从磁盘与 `media_files` 中移除一个媒体 URL；文件已不存在时也清理登记行。
+async fn purge_media_url(
+    settings: &Settings,
+    pool: &SqlitePool,
+    url: &str,
+) -> Result<PurgeOutcome, String> {
+    let path =
+        resolve_media_path(settings, url).ok_or_else(|| "不是合法的媒体路径".to_string())?;
+    let mut file_deleted = false;
+    let mut freed_bytes = 0i64;
+    match tokio::fs::metadata(&path).await {
+        Ok(meta) if meta.is_file() => {
+            tokio::fs::remove_file(&path)
+                .await
+                .map_err(|err| format!("删除文件失败：{err}"))?;
+            file_deleted = true;
+            freed_bytes = meta.len() as i64;
+        }
+        Ok(_) => return Err("目标不是普通文件".to_string()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("读取文件状态失败：{err}")),
+    }
+    let result = sqlx::query("DELETE FROM media_files WHERE url = ?")
+        .bind(url)
+        .execute(pool)
+        .await
+        .map_err(|err| format!("清理媒体登记失败：{err}"))?;
+    Ok(PurgeOutcome {
+        file_deleted,
+        freed_bytes,
+        record_deleted: result.rows_affected() > 0,
+    })
+}
+
 /// 删除本地媒体文件：仅上传者本人或管理员可删，未登记文件仅管理员可删。
-/// `trusted=true` 只用于回滚本请求刚上传、尚未入库的临时文件。
+/// 仍被任何内容引用的文件不会被删除；`trusted=true` 只用于回滚本请求刚上传的临时文件。
 pub async fn delete_media_file(
     settings: &Settings,
     pool: &SqlitePool,
@@ -241,8 +300,7 @@ pub async fn delete_media_file(
     trusted: bool,
 ) {
     let Some(url) = relative_url else { return };
-    let Some(path) = resolve_media_path(settings, url) else { return };
-    if !path.is_file() {
+    if resolve_media_path(settings, url).is_none() {
         return;
     }
 
@@ -273,14 +331,188 @@ pub async fn delete_media_file(
         }
     }
 
-    if let Err(err) = tokio::fs::remove_file(&path).await {
-        tracing::warn!("删除文件失败 {}：{err}", path.display());
-    } else {
-        let _ = sqlx::query("DELETE FROM media_files WHERE url = ?")
-            .bind(url)
-            .execute(pool)
-            .await;
+    match media_referenced(pool, url).await {
+        Ok(true) => {
+            tracing::info!("媒体仍被引用，跳过删除 url={url}");
+            return;
+        }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::error!("查询媒体引用失败 url={url}：{err}");
+            return;
+        }
     }
+    if let Err(message) = purge_media_url(settings, pool, url).await {
+        tracing::warn!("删除媒体失败 url={url}：{message}");
+    }
+}
+
+// --------------------------- 空引用媒体清理 ---------------------------
+
+async fn referenced_media_urls(pool: &SqlitePool) -> Result<HashMap<String, i64>, sqlx::Error> {
+    let sources = [
+        "SELECT avatar_url FROM users WHERE avatar_url LIKE '/media/%'",
+        "SELECT cover_url FROM artists WHERE cover_url LIKE '/media/%'",
+        "SELECT cover_url FROM albums WHERE cover_url LIKE '/media/%'",
+        "SELECT audio_url FROM tracks WHERE audio_url LIKE '/media/%'",
+    ];
+    let mut map: HashMap<String, i64> = HashMap::new();
+    for sql in sources {
+        for url in sqlx::query_scalar::<_, String>(sql).fetch_all(pool).await? {
+            *map.entry(url).or_insert(0) += 1;
+        }
+    }
+    Ok(map)
+}
+
+async fn collect_disk_files(
+    base: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, i64)>,
+) -> std::io::Result<()> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let mut entries = match tokio::fs::read_dir(&current).await {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            let meta = entry.metadata().await?;
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if meta.is_file() {
+                let Ok(relative) = entry.path().strip_prefix(base) else {
+                    continue;
+                };
+                let relative = relative.to_string_lossy().replace('\\', "/");
+                out.push((format!("/media/{relative}"), meta.len() as i64));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn orphan_kind(url: &str, recorded: Option<&str>) -> String {
+    if let Some(kind) = recorded {
+        return kind.to_string();
+    }
+    match url.strip_prefix("/media/").and_then(|rest| rest.split('/').next()) {
+        Some("covers") => KIND_COVER.to_string(),
+        Some("avatars") => KIND_AVATAR.to_string(),
+        Some("audio") => KIND_AUDIO.to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// 扫描磁盘与 `media_files`：列出无内容引用的资源，以及被引用但文件缺失的路径。
+pub async fn scan_orphan_media(
+    settings: &Settings,
+    pool: &SqlitePool,
+) -> ApiResult<MediaOrphanScan> {
+    let referenced = referenced_media_urls(pool).await?;
+
+    let mut disk_entries = Vec::new();
+    collect_disk_files(&settings.media_dir, &settings.media_dir, &mut disk_entries)
+        .await
+        .map_err(|err| AppError::internal(format!("扫描媒体目录失败：{err}")))?;
+    let disk: HashMap<String, i64> = disk_entries.into_iter().collect();
+
+    let records = sqlx::query_as::<_, (String, String, Option<i64>)>(
+        "SELECT url, kind, size FROM media_files",
+    )
+    .fetch_all(pool)
+    .await?;
+    let records: HashMap<String, (String, i64)> = records
+        .into_iter()
+        .map(|(url, kind, size)| (url, (kind, size.unwrap_or(0))))
+        .collect();
+
+    let mut items = Vec::new();
+    for (url, size) in &disk {
+        if referenced.contains_key(url) {
+            continue;
+        }
+        let recorded = records.get(url).map(|(kind, _)| kind.as_str());
+        items.push(MediaOrphan {
+            url: url.clone(),
+            kind: orphan_kind(url, recorded),
+            size: *size,
+            exists: true,
+            registered: records.contains_key(url),
+        });
+    }
+    for (url, (kind, size)) in &records {
+        if referenced.contains_key(url) || disk.contains_key(url) {
+            continue;
+        }
+        items.push(MediaOrphan {
+            url: url.clone(),
+            kind: kind.clone(),
+            size: *size,
+            exists: false,
+            registered: true,
+        });
+    }
+    items.sort_by(|a, b| a.url.cmp(&b.url));
+
+    let mut dangling: Vec<String> = Vec::new();
+    for url in referenced.keys() {
+        let exists = match resolve_media_path(settings, url) {
+            Some(path) => tokio::fs::metadata(&path)
+                .await
+                .map(|meta| meta.is_file())
+                .unwrap_or(false),
+            None => false,
+        };
+        if !exists {
+            dangling.push(url.clone());
+        }
+    }
+    dangling.sort();
+
+    let total_size: i64 = items.iter().filter(|item| item.exists).map(|item| item.size).sum();
+    Ok(MediaOrphanScan {
+        total: items.len() as i64,
+        total_size,
+        items,
+        dangling,
+    })
+}
+
+/// 清理所有无内容引用的媒体文件与登记行；被内容引用但文件缺失的只报告不删除。
+pub async fn cleanup_orphan_media(
+    settings: &Settings,
+    pool: &SqlitePool,
+) -> ApiResult<MediaCleanupOut> {
+    let scan = scan_orphan_media(settings, pool).await?;
+    let mut deleted_files = 0i64;
+    let mut deleted_records = 0i64;
+    let mut freed_bytes = 0i64;
+    let mut failed = Vec::new();
+    for item in scan.items {
+        match purge_media_url(settings, pool, &item.url).await {
+            Ok(outcome) => {
+                if outcome.file_deleted {
+                    deleted_files += 1;
+                }
+                if outcome.record_deleted {
+                    deleted_records += 1;
+                }
+                freed_bytes += outcome.freed_bytes;
+            }
+            Err(message) => failed.push(MediaCleanupFailure {
+                url: item.url,
+                message,
+            }),
+        }
+    }
+    Ok(MediaCleanupOut {
+        deleted_files,
+        deleted_records,
+        freed_bytes,
+        failed,
+    })
 }
 
 // --------------------------- 短期签名媒体链接 ---------------------------
