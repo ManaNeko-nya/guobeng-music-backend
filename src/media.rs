@@ -382,7 +382,8 @@ async fn collect_disk_files(
             if meta.is_dir() {
                 stack.push(entry.path());
             } else if meta.is_file() {
-                let Ok(relative) = entry.path().strip_prefix(base) else {
+                let path = entry.path();
+                let Ok(relative) = path.strip_prefix(base) else {
                     continue;
                 };
                 let relative = relative.to_string_lossy().replace('\\', "/");
