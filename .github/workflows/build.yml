@@ -25,7 +25,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       image: ${{ steps.meta.outputs.image }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: 解析版本与镜像名
         id: meta
@@ -47,7 +47,7 @@ jobs:
     name: cargo-test
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: 准备 Rust
         run: |
@@ -76,7 +76,7 @@ jobs:
           - arch: arm64
             target: aarch64-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: 准备 Rust
         run: |
@@ -169,7 +169,7 @@ jobs:
     name: windows-x86_64
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: 准备 Rust
         run: |
@@ -213,7 +213,7 @@ jobs:
             runner: macos-13
             target: x86_64-apple-darwin
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: 准备 Rust
         run: |
@@ -240,7 +240,7 @@ jobs:
     name: termux-aarch64
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: 准备 Rust
         run: |
