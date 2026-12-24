@@ -28,6 +28,11 @@
 - Dependabot 配置：`open-pull-requests-limit: 0` 暂时暂停版本更新 PR（恢复时将两处改为 5），
   忽略 `docker/build-push-action`、`docker/login-action`、`docker/setup-buildx-action`，并移除不存在的 labels 配置。
 
+### Fixed
+
+- 迁移 `0002` 改为在关闭外键下重建 `artists` / `albums` 表以移除 `owner_id`：旧库（含 Python 版遗留）
+  对该列存在表级外键与多套索引，`DROP COLUMN` 会失败；重建后新旧库结构一致、数据与外键保持不变。
+
 ## [2.15.0] - 2026-12-24
 
 ### Added
