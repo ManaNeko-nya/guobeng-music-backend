@@ -68,8 +68,7 @@
   默认密码最小长度 12、已移除的文档路由返回 404、API 版本头与错误码 / request_id、MD5 弃用头与 SHA-256 查询、
   keyset 游标分页（歌曲 / 艺人 / 专辑）、备份导出/导入与校验和拒绝、历史音频哈希补算、指标文件写出且无 HTTP 暴露、
   管理员/root 豁免上传限流。
-- GitHub Actions 新增 `cargo test`、macOS（arm64 / x64）与 Termux（aarch64-linux-android）构建，
-  Release 附带 `SHA256SUMS.txt`。
+- GitHub Actions 新增 `cargo test` 与 macOS（arm64 / x64）构建，Release 附带 `SHA256SUMS.txt`。
 - 密码哈希新增 Argon2id（标准 PHC 字符串）：新用户与 root 初始密码使用 Argon2id，旧 PBKDF2 哈希
   仍可登录并在成功后自动 rehash 升级。
 - 密码最小长度 `password_min_length` 可配置（8–128，默认 12），支持 `config.json` 与
