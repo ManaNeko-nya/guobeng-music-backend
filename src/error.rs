@@ -12,18 +12,53 @@ use serde_json::{json, Value};
 pub struct AppError {
     pub status: StatusCode,
     pub message: String,
+    /// 机器可读的稳定错误码（见 docs/api/16-错误码字典.md），不随文案变化。
+    pub error: &'static str,
     pub data: Option<Value>,
     /// 需要客户端等待的秒数，写入 `Retry-After` 响应头。
     pub retry_after: Option<u64>,
 }
 
+/// 未显式指定错误码时按 HTTP 状态码给出默认值。
+pub fn default_error_code(status: StatusCode) -> &'static str {
+    match status.as_u16() {
+        400 => "bad_request",
+        401 => "unauthorized",
+        403 => "forbidden",
+        404 => "not_found",
+        405 => "method_not_allowed",
+        406 => "not_acceptable",
+        409 => "conflict",
+        416 => "range_not_satisfiable",
+        422 => "validation_error",
+        429 => "rate_limited",
+        500 => "internal_error",
+        503 => "service_unavailable",
+        504 => "request_timeout",
+        507 => "insufficient_storage",
+        _ => "error",
+    }
+}
+
 impl AppError {
     pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        Self { status, message: message.into(), data: None, retry_after: None }
+        Self {
+            status,
+            message: message.into(),
+            error: default_error_code(status),
+            data: None,
+            retry_after: None,
+        }
     }
 
     pub fn with_retry_after(mut self, seconds: u64) -> Self {
         self.retry_after = Some(seconds);
+        self
+    }
+
+    /// 覆盖默认错误码，用于同一 HTTP 状态码下需要细分场景的错误。
+    pub fn with_error_code(mut self, code: &'static str) -> Self {
+        self.error = code;
         self
     }
 
@@ -61,6 +96,7 @@ impl AppError {
         Self {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             message: "参数校验失败".to_string(),
+            error: "validation_error",
             data: Some(json!({
                 "errors": [{ "field": field, "message": message.into() }]
             })),
@@ -84,6 +120,7 @@ impl std::error::Error for AppError {}
 #[derive(Serialize)]
 struct ErrorBody<'a> {
     code: u16,
+    error: &'a str,
     message: &'a str,
     data: &'a Option<Value>,
 }
@@ -93,6 +130,7 @@ impl IntoResponse for AppError {
         let status = self.status;
         let body = ErrorBody {
             code: status.as_u16(),
+            error: self.error,
             message: &self.message,
             data: &self.data,
         };
@@ -126,13 +164,17 @@ impl From<sqlx::Error> for AppError {
         match &err {
             sqlx::Error::PoolTimedOut => {
                 tracing::error!("数据库连接池耗尽：{err}");
-                Self::unavailable("数据库繁忙，请稍后重试").with_retry_after(5)
+                Self::unavailable("数据库繁忙，请稍后重试")
+                    .with_retry_after(5)
+                    .with_error_code("db_pool_timeout")
             }
             sqlx::Error::Database(db) => {
                 let code = db.code().unwrap_or_default().to_string();
                 if is_busy(&err) {
                     tracing::warn!("数据库写锁冲突：{err}");
-                    Self::unavailable("数据库繁忙，请稍后重试").with_retry_after(2)
+                    Self::unavailable("数据库繁忙，请稍后重试")
+                        .with_retry_after(2)
+                        .with_error_code("db_busy")
                 } else if code == "2067"
                     || code == "1555"
                     || db.message().contains("UNIQUE constraint")

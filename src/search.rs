@@ -229,8 +229,7 @@ pub const TITLE_THRESHOLD: f64 = 0.60;
 pub const SECONDARY_THRESHOLD: f64 = 0.50;
 /// 低于该比例一律不返回（八竿子打不着）。
 pub const MIN_RATE: f64 = 0.10;
-/// 单次检索参与内存排序的候选上限，超出按 id 倒序截断。
-pub const MAX_CANDIDATES: i64 = 5000;
+// 单次检索参与内存排序的候选上限由配置项 `search_max_candidates` 提供（默认 5000）。
 
 /// 查询的有效字符：去空白与标点、转小写、去重。中文按单字计。
 pub fn effective_chars(keyword: &str) -> Vec<char> {

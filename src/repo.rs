@@ -19,7 +19,7 @@ FROM albums al";
 
 pub const TRACK_SELECT: &str = "\
 SELECT t.id, t.album_id, t.title, t.order_index, t.audio_url, t.file_size, t.file_md5,
-       t.duration_sec, t.lyrics, t.created_at, t.updated_at,
+       t.file_sha256, t.duration_sec, t.lyrics, t.created_at, t.updated_at,
        (SELECT COUNT(*) FROM comments c WHERE c.track_id = t.id) AS comment_count
 FROM tracks t";
 

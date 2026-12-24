@@ -294,6 +294,7 @@ pub struct NewTrack {
     pub audio_url: Option<String>,
     pub file_size: Option<i64>,
     pub file_md5: Option<String>,
+    pub file_sha256: Option<String>,
     pub duration_sec: Option<f64>,
     pub order_index: Option<i64>,
     pub artist_ids: Vec<i64>,
@@ -337,8 +338,8 @@ pub async fn create_track(
     let now = now_text();
     let track_id: i64 = sqlx::query_scalar(
         "INSERT INTO tracks (album_id, title, order_index, audio_url, file_size, file_md5,
-                             duration_sec, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                             file_sha256, duration_sec, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(album.id)
     .bind(&title)
@@ -346,6 +347,7 @@ pub async fn create_track(
     .bind(&input.audio_url)
     .bind(input.file_size)
     .bind(&input.file_md5)
+    .bind(&input.file_sha256)
     .bind(input.duration_sec)
     .bind(&now)
     .bind(&now)

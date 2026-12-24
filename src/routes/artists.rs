@@ -7,6 +7,7 @@ use axum::{
 };
 use serde::Deserialize;
 
+use crate::cursor::{self, Cursor, CursorKey, Direction};
 use crate::dto::{ArtistBrief, ArtistDetail, Page, TrackWithAlbum};
 use crate::error::{ok, ApiResult, AppError};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, CurrentUser, OptionalUser, Pagination};
@@ -37,6 +38,8 @@ pub(crate) struct ArtistQuery {
     pub match_mode: Option<String>,
     #[serde(default)]
     pub sort: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 fn briefs(rows: &[ArtistRow]) -> Vec<ArtistBrief> {
@@ -60,7 +63,7 @@ async fn query_artists_relaxed(
     let sql = format!(
         "{ARTIST_SELECT} WHERE ({}) > 0 ORDER BY ar.id DESC LIMIT {}",
         score.expr,
-        crate::search::MAX_CANDIDATES
+        state.settings.search_max_candidates
     );
     let params: Vec<Param> = score.params.iter().cloned().map(Param::Text).collect();
     let rows = match tokio::time::timeout(
@@ -106,8 +109,15 @@ pub(crate) async fn query_artists(
     let keyword = query.q.trim().to_string();
     let sort = query.sort.as_deref().unwrap_or("name");
 
+    let cursor = cursor::parse_cursor(query.cursor.as_deref())?;
     let apply_keyword = !keyword.is_empty();
     if apply_keyword && mode == crate::search::MatchMode::Fuzzy {
+        if cursor.is_some() {
+            return Err(AppError::validation(
+                "query.cursor",
+                "fuzzy 搜索不支持 cursor 分页，请使用 page 分页",
+            ));
+        }
         // 空结果就是空结果，不再退回默认列表。
         return query_artists_relaxed(state, pagination, field, &keyword).await;
     }
@@ -127,26 +137,64 @@ pub(crate) async fn query_artists(
         .fetch_one(&state.db)
         .await?;
 
-    let order = match sort {
-        "name" => "ar.name ASC, ar.id DESC",
-        "created_at" => "ar.created_at DESC, ar.id DESC",
-        "albums" => "album_count DESC, ar.id DESC",
-        _ => "ar.name ASC, ar.id DESC",
+    let (order, key_expr, direction) = match sort {
+        "created_at" => ("ar.created_at DESC, ar.id DESC", "ar.created_at", Direction::Desc),
+        "albums" => (
+            "album_count DESC, ar.id DESC",
+            "(SELECT COUNT(DISTINCT aa.album_id) FROM album_artists aa WHERE aa.artist_id = ar.id)",
+            Direction::Desc,
+        ),
+        _ => ("ar.name ASC, ar.id ASC", "ar.name", Direction::Asc),
     };
-    let sql = format!("{ARTIST_SELECT} {filter} ORDER BY {order} LIMIT ? OFFSET ?");
+    let key_kind = if sort == "albums" { "int" } else { "text" };
+    let mut page_sql = format!("{ARTIST_SELECT}");
+    let mut where_sql = filter;
     let mut page_params = params;
-    page_params.push(Param::Int(pagination.page_size));
-    page_params.push(Param::Int(pagination.offset()));
-    let rows = bind_all(sqlx::query_as::<_, ArtistRow>(&sql), &page_params)
+    let mut has_more = false;
+    if let Some(cursor) = cursor.as_ref() {
+        cursor.validate_kind(key_kind)?;
+        let condition =
+            cursor::keyset_condition(key_expr, "ar.id", direction, cursor, &mut page_params)?;
+        if where_sql.is_empty() {
+            where_sql = format!("WHERE {condition}");
+        } else {
+            where_sql.push_str(" AND ");
+            where_sql.push_str(&condition);
+        }
+        page_sql.push_str(&format!(" {where_sql} ORDER BY {order} LIMIT ?"));
+        page_params.push(Param::Int(pagination.page_size + 1));
+    } else {
+        page_sql.push_str(&format!(" {where_sql} ORDER BY {order} LIMIT ? OFFSET ?"));
+        page_params.push(Param::Int(pagination.page_size + 1));
+        page_params.push(Param::Int(pagination.offset()));
+    }
+    let mut rows = bind_all(sqlx::query_as::<_, ArtistRow>(&page_sql), &page_params)
         .fetch_all(&state.db)
         .await?;
+    if rows.len() as i64 > pagination.page_size {
+        rows.truncate(pagination.page_size.max(0) as usize);
+        has_more = true;
+    }
+    let next_cursor = if has_more {
+        rows.last().map(|last| {
+            let key = match sort {
+                "created_at" => CursorKey::Text(last.created_at.clone()),
+                "albums" => CursorKey::Int(last.album_count),
+                _ => CursorKey::Text(last.name.clone()),
+            };
+            Cursor::new(last.id, key).encode()
+        })
+    } else {
+        None
+    };
 
     Ok(Page::new(
         briefs(&rows),
         total,
         pagination.page,
         pagination.page_size,
-    ))
+    )
+    .with_cursor(next_cursor))
 }
 
 async fn list_artists(

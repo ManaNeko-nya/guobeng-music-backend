@@ -1,46 +1,52 @@
-//! 安全：PBKDF2 密码哈希、JWT access token、opaque refresh token、登录限流。
+//! 安全：Argon2id 密码哈希（兼容旧 PBKDF2 校验与自动升级）、JWT access token、opaque refresh token、登录限流。
 
-use std::{
-    collections::HashMap,
-    sync::{Mutex, OnceLock},
-    time::{Duration, Instant},
+use std::sync::OnceLock;
+
+use argon2::{
+    password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier},
+    Argon2,
 };
-
 use base64::{engine::general_purpose::STANDARD_NO_PAD, engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::{decode, decode_header, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
 
 use crate::error::{ApiResult, AppError};
 use crate::state::AppState;
 
-pub const PASSWORD_SCHEME: &str = "pbkdf2_sha256";
-pub const PBKDF2_ITERATIONS: u32 = 600_000;
-const SALT_BYTES: usize = 16;
-const HASH_BYTES: usize = 32;
+pub const ARGON2_SCHEME: &str = "argon2id";
+/// 旧版 PBKDF2 哈希串的 scheme 字段，仅用于兼容验证与登录后自动升级。
+pub const LEGACY_PBKDF2_SCHEME: &str = "pbkdf2_sha256";
 
-pub fn hash_password(password: &str) -> String {
-    let mut salt = [0u8; SALT_BYTES];
-    rand::thread_rng().fill_bytes(&mut salt);
-    let mut digest = [0u8; HASH_BYTES];
-    pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, PBKDF2_ITERATIONS, &mut digest);
-    format!(
-        "{PASSWORD_SCHEME}${PBKDF2_ITERATIONS}${}${}",
-        STANDARD_NO_PAD.encode(salt),
-        STANDARD_NO_PAD.encode(digest)
-    )
+/// 新密码统一使用 Argon2id（默认参数 m=19456 KiB, t=2, p=1），输出标准 PHC 字符串。
+pub fn hash_password(password: &str) -> Result<String, String> {
+    Argon2::default()
+        .hash_password(password.as_bytes())
+        .map(|hash| hash.to_string())
+        .map_err(|err| format!("Argon2id 哈希失败：{err}"))
 }
 
 pub fn verify_password(password: &str, stored: &str) -> bool {
+    if stored.starts_with("$argon2") {
+        let Ok(parsed) = PasswordHash::new(stored) else { return false };
+        return Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok();
+    }
+    verify_legacy_pbkdf2(password, stored)
+}
+
+fn verify_legacy_pbkdf2(password: &str, stored: &str) -> bool {
     let mut parts = stored.split('$');
     let (Some(scheme), Some(iterations), Some(salt), Some(expected)) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         return false;
     };
-    if scheme != PASSWORD_SCHEME {
+    if scheme != LEGACY_PBKDF2_SCHEME {
         return false;
     }
     let Ok(iterations) = iterations.parse::<u32>() else { return false };
@@ -67,13 +73,20 @@ fn acquire_password_slot(state: &AppState) -> ApiResult<tokio::sync::OwnedSemaph
 }
 
 pub async fn hash_password_guarded(state: &AppState, password: String) -> ApiResult<String> {
+    let started = std::time::Instant::now();
     let _slot = acquire_password_slot(state)?;
-    tokio::task::spawn_blocking(move || hash_password(&password))
+    let result = tokio::task::spawn_blocking(move || hash_password(&password))
         .await
         .map_err(|err| {
             tracing::error!("密码哈希任务异常：{err}");
             AppError::internal("密码处理失败")
-        })
+        })?
+        .map_err(|err| {
+            tracing::error!("{err}");
+            AppError::internal("密码处理失败")
+        });
+    state.metrics.record_password_op(started.elapsed());
+    result
 }
 
 pub async fn verify_password_guarded(
@@ -81,13 +94,16 @@ pub async fn verify_password_guarded(
     password: String,
     stored: String,
 ) -> ApiResult<bool> {
+    let started = std::time::Instant::now();
     let _slot = acquire_password_slot(state)?;
-    tokio::task::spawn_blocking(move || verify_password(&password, &stored))
+    let result = tokio::task::spawn_blocking(move || verify_password(&password, &stored))
         .await
         .map_err(|err| {
             tracing::error!("密码校验任务异常：{err}");
             AppError::internal("密码校验失败")
-        })
+        });
+    state.metrics.record_password_op(started.elapsed());
+    result
 }
 
 /// 等长比较，耗时与差异位置无关。
@@ -103,20 +119,16 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 pub fn needs_rehash(stored: &str) -> bool {
-    let mut parts = stored.split('$');
-    match (parts.next(), parts.next()) {
-        (Some(scheme), Some(iterations)) => {
-            scheme != PASSWORD_SCHEME
-                || iterations.parse::<u32>().map(|value| value < PBKDF2_ITERATIONS).unwrap_or(true)
-        }
-        _ => true,
+    match PasswordHash::new(stored) {
+        Ok(parsed) => parsed.algorithm.as_str() != ARGON2_SCHEME,
+        Err(_) => true,
     }
 }
 
 /// 账号不存在时也做一次等价耗时校验，避免按响应时间枚举用户名。
 pub fn dummy_password_hash() -> &'static str {
     static DUMMY: OnceLock<String> = OnceLock::new();
-    DUMMY.get_or_init(|| hash_password("timing-equalizer-not-a-real-password"))
+    DUMMY.get_or_init(|| hash_password("timing-equalizer-not-a-real-password").unwrap_or_default())
 }
 
 pub fn validate_password_strength(password: &str, min_length: usize) -> Result<(), String> {
@@ -151,6 +163,12 @@ pub struct Claims {
     pub jti: String,
 }
 
+/// 密钥指纹：放在 JWT header 的 `kid` 中，让验签方能直接定位对应密钥。
+pub fn key_id(secret: &str) -> String {
+    let digest = Sha256::digest(secret.as_bytes());
+    hex(&digest[..8])
+}
+
 pub fn create_access_token(user_uuid: &str, secret: &str, ttl: i64) -> (String, i64) {
     let now = chrono::Utc::now().timestamp();
     let mut jti = [0u8; 8];
@@ -163,8 +181,10 @@ pub fn create_access_token(user_uuid: &str, secret: &str, ttl: i64) -> (String, 
         exp: now + ttl,
         jti: hex(&jti),
     };
+    let mut header = Header::new(Algorithm::HS256);
+    header.kid = Some(key_id(secret));
     let token = encode(
-        &Header::new(Algorithm::HS256),
+        &header,
         &claims,
         &EncodingKey::from_secret(secret.as_bytes()),
     )
@@ -172,7 +192,37 @@ pub fn create_access_token(user_uuid: &str, secret: &str, ttl: i64) -> (String, 
     (token, ttl)
 }
 
-pub fn decode_access_token(token: &str, secret: &str) -> Option<Claims> {
+/// 先用主密钥验签；传入旧密钥列表时同时接受轮换过渡期内的旧令牌。
+/// 带 `kid` 的令牌优先用匹配密钥，未带 `kid` 的旧令牌逐个尝试。
+pub fn decode_access_token(token: &str, primary: &str, previous: &[String]) -> Option<Claims> {
+    let header = decode_header(token)
+        .map_err(|err| tracing::debug!("JWT 头部解析失败：{err}"))
+        .ok()?;
+    let mut candidates: Vec<&str> = Vec::with_capacity(previous.len() + 1);
+    if let Some(kid) = header.kid.as_deref() {
+        if key_id(primary) == kid {
+            candidates.push(primary);
+        }
+        for key in previous {
+            if key_id(key) == kid {
+                candidates.push(key);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        candidates.push(primary);
+        candidates.extend(previous.iter().map(String::as_str));
+    }
+    for secret in candidates {
+        if let Some(claims) = verify_access_token(token, secret) {
+            return Some(claims);
+        }
+    }
+    tracing::debug!("JWT 校验失败：签名不匹配或已过期");
+    None
+}
+
+fn verify_access_token(token: &str, secret: &str) -> Option<Claims> {
     let mut validation = Validation::new(Algorithm::HS256);
     validation.validate_exp = true;
     validation.validate_nbf = true;
@@ -212,76 +262,159 @@ pub fn hex(raw: &[u8]) -> String {
 
 // ------------------------------ 登录限流 ------------------------------
 
+/// 限流状态存 SQLite（`rate_limit_failures` / `rate_limit_locks`）：
+/// 进程重启不再清零，多实例共享同一数据库时也共享失败计数与锁定状态。
 pub struct LoginRateLimiter {
+    db: SqlitePool,
     max_attempts: usize,
-    window: Duration,
-    lock_for: Duration,
-    inner: Mutex<Inner>,
+    window_ms: i64,
+    lock_ms: i64,
 }
-
-#[derive(Default)]
-struct Inner {
-    failures: HashMap<String, Vec<Instant>>,
-    locked: HashMap<String, Instant>,
-}
-
-const MAX_KEYS: usize = 10_000;
 
 impl LoginRateLimiter {
-    pub fn new(max_attempts: usize, window_seconds: i64, lock_seconds: i64) -> Self {
+    pub fn new(db: SqlitePool, max_attempts: usize, window_seconds: i64, lock_seconds: i64) -> Self {
         Self {
-            max_attempts,
-            window: Duration::from_secs(window_seconds.max(1) as u64),
-            lock_for: Duration::from_secs(lock_seconds.max(1) as u64),
-            inner: Mutex::new(Inner::default()),
+            db,
+            max_attempts: max_attempts.max(1),
+            window_ms: window_seconds.max(1) * 1000,
+            lock_ms: lock_seconds.max(1) * 1000,
         }
     }
 
-    pub fn locked_seconds(&self, key: &str) -> i64 {
-        let Ok(mut inner) = self.inner.lock() else { return 0 };
-        let Some(until) = inner.locked.get(key).copied() else { return 0 };
-        let now = Instant::now();
+    fn now_ms() -> i64 {
+        chrono::Utc::now().timestamp_millis()
+    }
+
+    pub async fn locked_seconds(&self, key: &str) -> Result<i64, sqlx::Error> {
+        let now = Self::now_ms();
+        let until: Option<i64> =
+            sqlx::query_scalar("SELECT locked_until FROM rate_limit_locks WHERE key = ?")
+                .bind(key)
+                .fetch_optional(&self.db)
+                .await?;
+        let Some(until) = until else { return Ok(0) };
         if until <= now {
-            inner.locked.remove(key);
-            return 0;
+            sqlx::query("DELETE FROM rate_limit_locks WHERE key = ?")
+                .bind(key)
+                .execute(&self.db)
+                .await?;
+            return Ok(0);
         }
-        (until - now).as_secs() as i64
+        Ok((until - now + 999) / 1000)
     }
 
-    pub fn register_failure(&self, key: &str) {
-        let locked_hit = {
-            let Ok(mut inner) = self.inner.lock() else { return };
-            if inner.failures.len() >= MAX_KEYS {
-                let now = Instant::now();
-                let window = self.window;
-                inner.failures.retain(|_, times| {
-                    times.retain(|time| now.duration_since(*time) < window);
-                    !times.is_empty()
-                });
-                inner.locked.retain(|_, until| *until > now);
-            }
-            let now = Instant::now();
-            let times = inner.failures.entry(key.to_string()).or_default();
-            times.push(now);
-            let window = self.window;
-            times.retain(|time| now.duration_since(*time) < window);
-            if times.len() >= self.max_attempts {
-                inner.locked.insert(key.to_string(), now + self.lock_for);
-                inner.failures.remove(key);
-                true
-            } else {
-                false
-            }
-        };
-        // 日志放在锁外：写日志再快也不应该占着限流器的锁。
-        if locked_hit {
+    pub async fn register_failure(&self, key: &str) -> Result<(), sqlx::Error> {
+        let now = Self::now_ms();
+        let window_start = now - self.window_ms;
+        let mut tx = crate::sqlutil::begin_write(&self.db).await?;
+        // 顺带清理全表过期记录，避免键数量无限增长。
+        sqlx::query("DELETE FROM rate_limit_failures WHERE occurred_at <= ?")
+            .bind(window_start)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM rate_limit_locks WHERE locked_until <= ?")
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO rate_limit_failures (key, occurred_at) VALUES (?, ?)")
+            .bind(key)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rate_limit_failures WHERE key = ? AND occurred_at > ?",
+        )
+        .bind(key)
+        .bind(window_start)
+        .fetch_one(&mut *tx)
+        .await?;
+        let locked = count >= self.max_attempts as i64;
+        if locked {
+            sqlx::query(
+                "INSERT INTO rate_limit_locks (key, locked_until) VALUES (?, ?)
+                 ON CONFLICT(key) DO UPDATE SET locked_until = excluded.locked_until",
+            )
+            .bind(key)
+            .bind(now + self.lock_ms)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM rate_limit_failures WHERE key = ?")
+                .bind(key)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        // 日志放在事务外，不占着写锁。
+        if locked {
             tracing::warn!("失败次数过多，已临时锁定 key={key}");
         }
+        Ok(())
     }
 
-    pub fn register_success(&self, key: &str) {
-        let Ok(mut inner) = self.inner.lock() else { return };
-        inner.failures.remove(key);
-        inner.locked.remove(key);
+    pub async fn register_success(&self, key: &str) -> Result<(), sqlx::Error> {
+        let mut tx = crate::sqlutil::begin_write(&self.db).await?;
+        sqlx::query("DELETE FROM rate_limit_failures WHERE key = ?")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM rate_limit_locks WHERE key = ?")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+/// 按 IP 的上传频率限制（滑动窗口，状态存 SQLite `upload_rate_events`）。
+/// `max_per_minute = 0` 表示关闭限流。
+pub struct UploadThrottle {
+    db: SqlitePool,
+    max_per_minute: usize,
+    window_ms: i64,
+}
+
+impl UploadThrottle {
+    pub fn new(db: SqlitePool, max_per_minute: usize) -> Self {
+        Self {
+            db,
+            max_per_minute,
+            window_ms: 60_000,
+        }
+    }
+
+    /// 记录一次上传尝试；被限流时返回需要等待的秒数。
+    pub async fn check(&self, ip: &str) -> Result<Option<i64>, sqlx::Error> {
+        if self.max_per_minute == 0 {
+            return Ok(None);
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let window_start = now - self.window_ms;
+        let mut tx = crate::sqlutil::begin_write(&self.db).await?;
+        sqlx::query("DELETE FROM upload_rate_events WHERE occurred_at <= ?")
+            .bind(window_start)
+            .execute(&mut *tx)
+            .await?;
+        let (count, oldest): (i64, Option<i64>) = sqlx::query_as(
+            "SELECT COUNT(*), MIN(occurred_at) FROM upload_rate_events
+             WHERE ip = ? AND occurred_at > ?",
+        )
+        .bind(ip)
+        .bind(window_start)
+        .fetch_one(&mut *tx)
+        .await?;
+        if count >= self.max_per_minute as i64 {
+            let oldest = oldest.unwrap_or(now);
+            let wait_ms = (oldest + self.window_ms - now).max(1000);
+            tx.commit().await?;
+            return Ok(Some((wait_ms + 999) / 1000));
+        }
+        sqlx::query("INSERT INTO upload_rate_events (ip, occurred_at) VALUES (?, ?)")
+            .bind(ip)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(None)
     }
 }

@@ -98,7 +98,11 @@ pub async fn load_user(parts: &Parts, state: &AppState) -> Option<UserRow> {
         return Some(user.0.clone());
     }
     let token = bearer_token(parts)?;
-    let claims = decode_access_token(&token, &state.settings.secret_key)?;
+    let claims = decode_access_token(
+        &token,
+        &state.settings.secret_key,
+        &state.settings.previous_secret_keys,
+    )?;
     let user = sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE uuid = ?")
         .bind(&claims.sub)
         .fetch_optional(&state.db)
@@ -129,11 +133,24 @@ impl FromRequestParts<AppState> for OptionalUser {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, AppError> {
-        Ok(OptionalUser(load_user(parts, state).await))
+        // 只有完全没带 Authorization 头才按游客处理；
+        // 带了头但令牌缺失/无效/过期/用户停用，一律 401，避免静默降级成游客返回 200。
+        if !parts.headers.contains_key(header::AUTHORIZATION) {
+            return Ok(OptionalUser(None));
+        }
+        match load_user(parts, state).await {
+            Some(user) => Ok(OptionalUser(Some(user))),
+            None => Err(AppError::unauthorized("登录状态无效或已过期，请重新登录")),
+        }
     }
 }
 
 // ------------------------------ 分页 ------------------------------
+
+/// 页码与单页条数上限：两者都有上界后，OFFSET 最大值固定为 (MAX_PAGE - 1) * MAX_PAGE_SIZE。
+pub const MAX_PAGE: i64 = 10_000;
+pub const MAX_PAGE_SIZE: i64 = 100;
+const MAX_OFFSET: i64 = (MAX_PAGE - 1) * MAX_PAGE_SIZE;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Pagination {
@@ -143,7 +160,11 @@ pub struct Pagination {
 
 impl Pagination {
     pub fn offset(self) -> i64 {
-        (self.page - 1) * self.page_size
+        self.page
+            .saturating_sub(1)
+            .checked_mul(self.page_size)
+            .unwrap_or(MAX_OFFSET)
+            .clamp(0, MAX_OFFSET)
     }
 }
 
@@ -166,15 +187,25 @@ impl FromRequestParts<AppState> for Pagination {
         let page = match query.page.as_deref() {
             None | Some("") => 1,
             Some(raw) => match raw.parse::<i64>() {
-                Ok(value) if value >= 1 => value,
-                _ => return Err(AppError::validation("page", "必须是不小于 1 的整数")),
+                Ok(value) if (1..=MAX_PAGE).contains(&value) => value,
+                _ => {
+                    return Err(AppError::validation(
+                        "page",
+                        format!("必须是 1-{MAX_PAGE} 之间的整数"),
+                    ))
+                }
             },
         };
         let page_size = match query.page_size.as_deref() {
             None | Some("") => 20,
             Some(raw) => match raw.parse::<i64>() {
-                Ok(value) if (1..=100).contains(&value) => value,
-                _ => return Err(AppError::validation("page_size", "必须在 1-100 之间")),
+                Ok(value) if (1..=MAX_PAGE_SIZE).contains(&value) => value,
+                _ => {
+                    return Err(AppError::validation(
+                        "page_size",
+                        format!("必须在 1-{MAX_PAGE_SIZE} 之间"),
+                    ))
+                }
             },
         };
         Ok(Pagination { page, page_size })

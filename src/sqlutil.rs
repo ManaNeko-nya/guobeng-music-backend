@@ -10,17 +10,25 @@ use sqlx::{
 
 /// 开启写事务：`BEGIN IMMEDIATE` 在事务开始就取写锁，
 /// 避免默认 `BEGIN` 的「先读后写」在并发下升级失败（SQLITE_BUSY 立即返回）。
-/// 拿锁本身遇到 busy 时重试 3 次，每次间隔递增。
+/// 拿锁本身遇到 busy 时最多重试 5 次，采用指数退避并叠加随机抖动，降低高并发写持续撞锁。
 pub async fn begin_write(
     db: &SqlitePool,
 ) -> Result<Transaction<'static, Sqlite>, sqlx::Error> {
+    use rand::Rng;
+    const MAX_RETRIES: u32 = 5;
+    const BASE_MS: u64 = 20;
+    const MAX_DELAY_MS: u64 = 500;
+
     let mut attempt = 0u32;
     loop {
         match db.begin_with("BEGIN IMMEDIATE").await {
             Ok(tx) => return Ok(tx),
-            Err(err) if crate::error::is_busy(&err) && attempt < 3 => {
+            Err(err) if crate::error::is_busy(&err) && attempt < MAX_RETRIES => {
                 attempt += 1;
-                tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt))).await;
+                let exponential =
+                    BASE_MS.saturating_mul(1u64 << (attempt - 1)).min(MAX_DELAY_MS);
+                let jitter = rand::thread_rng().gen_range(0..=(exponential / 2 + 1));
+                tokio::time::sleep(Duration::from_millis(exponential + jitter)).await;
             }
             Err(err) => return Err(err),
         }
@@ -31,6 +39,7 @@ pub async fn begin_write(
 pub enum Param {
     Text(String),
     Int(i64),
+    Float(f64),
 }
 
 /// `IN (...)` 的占位符串，例如 3 -> "?,?,?"。
@@ -48,6 +57,7 @@ impl<'q, O> Bindable<'q> for QueryAs<'q, Sqlite, O, SqliteArguments<'q>> {
         match param {
             Param::Text(value) => self.bind(value.clone()),
             Param::Int(value) => self.bind(*value),
+            Param::Float(value) => self.bind(*value),
         }
     }
 }
@@ -57,6 +67,7 @@ impl<'q, O> Bindable<'q> for QueryScalar<'q, Sqlite, O, SqliteArguments<'q>> {
         match param {
             Param::Text(value) => self.bind(value.clone()),
             Param::Int(value) => self.bind(*value),
+            Param::Float(value) => self.bind(*value),
         }
     }
 }

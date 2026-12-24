@@ -8,6 +8,7 @@ use axum::{
 use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use serde::Deserialize;
 
+use crate::cursor::{self, Cursor, CursorKey, Direction};
 use crate::dto::{AlbumBrief, AlbumDetail, Page};
 use crate::error::{ok, ApiResult, AppError};
 use crate::extract::{
@@ -53,6 +54,8 @@ pub(crate) struct AlbumQuery {
     pub year: Option<i64>,
     #[serde(default)]
     pub album_type: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 struct AlbumFilter {
@@ -139,7 +142,7 @@ async fn query_albums_relaxed(
          ORDER BY al2.id DESC LIMIT {}",
         filter.sql,
         score.expr,
-        crate::search::MAX_CANDIDATES
+        state.settings.search_max_candidates
     );
     let mut params = filter.params;
     params.extend(score.params.iter().cloned().map(Param::Text));
@@ -192,8 +195,15 @@ pub(crate) async fn query_albums(
     let mode = crate::search::parse_match(query.match_mode.as_deref())?;
     let keyword = query.q.trim().to_string();
 
+    let cursor = cursor::parse_cursor(query.cursor.as_deref())?;
     let apply_keyword = !keyword.is_empty();
     if apply_keyword && mode == crate::search::MatchMode::Fuzzy {
+        if cursor.is_some() {
+            return Err(AppError::validation(
+                "query.cursor",
+                "fuzzy 搜索不支持 cursor 分页，请使用 page 分页",
+            ));
+        }
         // 空结果就是空结果，不再退回默认列表。
         return query_albums_relaxed(state, pagination, user, &query, field, &keyword).await;
     }
@@ -210,26 +220,65 @@ pub(crate) async fn query_albums(
         .await?;
 
     let sort = query.sort.as_deref().unwrap_or("updated_at");
-    let order = match sort {
-        "created_at" => "al.created_at DESC, al.id DESC",
-        "views" => "al.view_count DESC, al.id DESC",
-        "score" => "al.score DESC, al.id DESC",
-        "release" => "al.release_date DESC, al.id DESC",
-        "title" => "al.title DESC, al.id DESC",
-        _ => "al.updated_at DESC, al.id DESC",
+    let (order, key_expr) = match sort {
+        "created_at" => ("al.created_at DESC, al.id DESC", "al.created_at"),
+        "views" => ("al.view_count DESC, al.id DESC", "al.view_count"),
+        "score" => ("COALESCE(al.score, -1.0) DESC, al.id DESC", "COALESCE(al.score, -1.0)"),
+        "release" => (
+            "COALESCE(al.release_date, '') DESC, al.id DESC",
+            "COALESCE(al.release_date, '')",
+        ),
+        "title" => ("al.title DESC, al.id DESC", "al.title"),
+        _ => ("al.updated_at DESC, al.id DESC", "al.updated_at"),
     };
-    let sql = format!("{ALBUM_SELECT} {} ORDER BY {order} LIMIT ? OFFSET ?", filter.sql);
+    let key_kind = match sort {
+        "views" => "int",
+        "score" => "float",
+        _ => "text",
+    };
+    let mut page_sql = format!("{ALBUM_SELECT} {}", filter.sql);
     let mut params = filter.params;
-    params.push(Param::Int(pagination.page_size));
-    params.push(Param::Int(pagination.offset()));
-    let rows = bind_all(sqlx::query_as::<_, AlbumRow>(&sql), &params)
+    if let Some(cursor) = cursor.as_ref() {
+        cursor.validate_kind(key_kind)?;
+        let condition =
+            cursor::keyset_condition(key_expr, "al.id", Direction::Desc, cursor, &mut params)?;
+        page_sql.push_str(" AND ");
+        page_sql.push_str(&condition);
+        page_sql.push_str(&format!(" ORDER BY {order} LIMIT ?"));
+        params.push(Param::Int(pagination.page_size + 1));
+    } else {
+        page_sql.push_str(&format!(" ORDER BY {order} LIMIT ? OFFSET ?"));
+        params.push(Param::Int(pagination.page_size + 1));
+        params.push(Param::Int(pagination.offset()));
+    }
+    let mut rows = bind_all(sqlx::query_as::<_, AlbumRow>(&page_sql), &params)
         .fetch_all(&state.db)
         .await?;
+    let mut has_more = false;
+    if rows.len() as i64 > pagination.page_size {
+        rows.truncate(pagination.page_size.max(0) as usize);
+        has_more = true;
+    }
+    let next_cursor = if has_more {
+        rows.last().map(|last| {
+            let key = match sort {
+                "created_at" => CursorKey::Text(last.created_at.clone()),
+                "views" => CursorKey::Int(last.view_count),
+                "score" => CursorKey::Float(last.score.unwrap_or(-1.0)),
+                "release" => CursorKey::Text(last.release_date.clone().unwrap_or_default()),
+                "title" => CursorKey::Text(last.title.clone()),
+                _ => CursorKey::Text(last.updated_at.clone()),
+            };
+            Cursor::new(last.id, key).encode()
+        })
+    } else {
+        None
+    };
 
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
     let mut albums = hydrate::albums_brief(&state.db, &ids).await?;
     let items = ids.iter().filter_map(|id| albums.remove(id)).collect();
-    Ok(Page::new(items, total, pagination.page, pagination.page_size))
+    Ok(Page::new(items, total, pagination.page, pagination.page_size).with_cursor(next_cursor))
 }
 
 async fn list_albums(

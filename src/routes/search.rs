@@ -90,6 +90,7 @@ async fn search_all(
                     field: query.field,
                     match_mode: query.match_mode,
                     sort: query.sort,
+                    cursor: None,
                 },
             )
             .await?,

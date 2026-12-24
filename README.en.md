@@ -15,6 +15,11 @@
 
 ---
 
+> **AI写作警告！讨厌AI的请及时退出！**
+>
+> Code and documentation in this repository are written with AI assistance. If that is not acceptable to you,
+> please stop using this project now.
+
 The **backend** of a personal music library: one executable and one JSON API.
 
 It models the `Artist → Album → Track` hierarchy, LRC lyrics, favorite lists, comments, play history and accounts
@@ -48,14 +53,20 @@ database is shaped or where files live.
   favorites and history all inherit that rule
 - Content (artists / albums / tracks / lyrics) can be uploaded, created, edited, deleted, replaced and reordered by
   admins only
-- Audio uploads up to 1GB per file, supporting mp3 / flac / wav / m4a / aac / ogg / opus. The server computes an
-  MD5 and rejects duplicates with 409, naming the existing track ID
+- Audio uploads up to 1GB per file, supporting mp3 / flac / wav / m4a / aac / ogg / opus. The server computes
+  SHA-256 and MD5 (MD5 is deprecated); `/files/upload?kind=audio`, album uploads and audio replacement all reject
+  duplicates by either hash with 409, naming the existing track ID. Generic uploads support an `Idempotency-Key`
+  header for safe retries, with at most 2 uploads processed concurrently. Each IP is limited to 10 uploads per
+  minute by default (429 when exceeded), and uploads are rejected with 507 when the media quota or the disk free
+  watermark is reached
 - Or store just an external `http(s)` audio URL and keep the bytes off the server
 - Tracks can move between albums, change artists and tags, and be reordered; `order_index` is compacted
   automatically with no gaps
 - Dedicated audio replacement endpoint that keeps the track ID, lyrics, comments, favorites and history intact
 - Unified search `/search` across tracks, albums and artists with `fuzzy` / `exact` / `contains`. Fuzzy search
-  ranks by match ratio with titles first, and an empty match returns an empty list
+  ranks by match ratio with titles first, and an empty match returns an empty list; the candidate cap is
+  configurable via `search_max_candidates` (default 5000)
+- List endpoints support keyset cursor pagination (`next_cursor` / `cursor`) while keeping `page` / `page_size`
 
 **Playback**
 
@@ -95,20 +106,49 @@ database is shaped or where files live.
   `allow_registration=false`), setting role to `admin` or `user`, and physical account deletion (root itself cannot
   be deleted or demoted)
 - Artists, albums and tracks have no owner relation; `is_public` only decides whether ordinary users can see them
-- `allow_registration` and `allow_guest` are hot-reloaded without restart
-- With `allow_guest=false`, every endpoint except login / register / refresh requires a token
-- Passwords use PBKDF2-HMAC-SHA256 with 600,000 iterations and a random salt; the hash records its scheme and
-  iteration count so parameters can be upgraded smoothly
+- `allow_registration` and `allow_guest` are hot-reloaded within about one second, without restart
+- With `allow_guest=false`, every endpoint except login / register / refresh requires a token (the `/health`
+  and `/healthz` probes are always public)
+- Requests without an `Authorization` header are treated as guests; a present but invalid or expired token
+  always returns 401 instead of silently falling back to guest
+- Login / registration / password-change rate-limit state lives in SQLite, so restarts do not reset it and
+  multiple instances sharing one database share counters
+- Batch favorite checks accept at most 200 track IDs; invalid IDs or more than 200 return 422 instead of silent truncation
+- Passwords use Argon2id (standard PHC strings); legacy PBKDF2-HMAC-SHA256 hashes still log in and are
+  automatically rehashed to Argon2id on successful login
+- Minimum password length defaults to 12 (configurable 8–128) via `password_min_length` in `config.json` or
+  `MUSIC_SERVER_PASSWORD_MIN_LENGTH` (environment variable wins)
 
 **Operations**
 
 - One binary plus `config.json` and a `data/` directory
 - Missing keys in `config.json` are written back with defaults, so every option stays visible
-- `/health` liveness probe: the public response carries only status; admins or debug mode also get version and
-  library stats
-- `/docs` serves the contract entry point; the full contract lives in [`docs/API.md`](docs/API.md)
+- `/health` liveness probe: always public and carries only status for guests; only a valid admin token gets
+  version and library stats (`--debug` no longer exposes them to anonymous or regular users)
+- `/healthz` minimal probe: permanently public, reads no database and parses no token; suitable for Docker
+  HEALTHCHECK / Kubernetes probes
+- Database schema is managed by versioned migrations in `migrations/`, applied automatically on startup
+  (including dropping the legacy `owner_id` columns left over from 2.13.0)
+- Interface documentation is maintained as Markdown under [`docs/api/`](docs/api/README.md), split by module;
+  the server does not serve an online documentation page
+- API versioning: every response carries `X-API-Version: v1`; clients may send `X-API-Version` (unsupported returns
+  406); breaking changes only go to `/api/v2`, and deprecated features get `Deprecation` / `Sunset` / `Link`
+  headers plus at least 6 months of notice in CHANGELOG (currently deprecated: the `md5` query param and the
+  `file_md5` / `md5` fields — use `sha256`)
+- Error responses carry a stable `error` code and `request_id` (also exposed as `X-Request-ID`) for programmatic
+  handling and troubleshooting
+- Structured logs: written to `data/server.log`; setting `LOG_FORMAT=json` emits one JSON object per line
+- Runtime metrics: request counts, status classes, latency histogram, database pool, storage usage, uploads and
+  password-hash time are periodically written to `data/metrics.json`. **Logs and metrics are local files only:
+  there is no `/metrics` or any HTTP endpoint for them** (privacy boundary)
+- Maintenance commands: `--backfill-hashes` computes SHA-256/MD5 for legacy local audio; `--export-backup <DIR>`
+  writes a consistent DB snapshot, media copies and a checksummed `manifest.json`; `--import-backup <DIR>` verifies
+  everything and restores into an empty target
 - Browser cross-origin calls are denied by default; configure allowed Origins with `MUSIC_SERVER_CORS_ORIGINS`
 - Media hygiene: admins can detect and clean unreferenced media files through `/api/v1/media/orphans`
+- **Public deployment warning**: defaults allow anonymous access to all public content (`allow_guest=true`) and
+  listen on loopback only. Before exposing to the public network, set `allow_guest=false` and avoid `*` in
+  `MUSIC_SERVER_CORS_ORIGINS`.
 
 ## Usage
 
@@ -121,11 +161,17 @@ Place the executable anywhere and start it:
 ```
 
 - On first launch it creates `config.json`, `data/` and a root account in the executable's directory; the random
-  root password is written to `data/root_password.txt` and printed to the terminal
+  root password is written to `data/root_password.txt` as the bare password (safe to `cat`), while the username and
+  notice go to `data/root_password.notice.txt`; both are also printed to the terminal
 - Default listeners are `127.0.0.1:8000` and `[::1]:8000`
 - External dual-stack: `--host 0.0.0.0 --host-ipv6 ::`
 - IPv4 only: `--host-ipv6 ""`
-- Other flags: `--port`, `--base-dir`, `--data-dir`, `--debug`, `--no-docs`, `--init-only`
+- Other flags: `--port`, `--base-dir`, `--data-dir`, `--debug`, `--init-only`, `--backfill-hashes`,
+  `--export-backup <DIR>`, `--import-backup <DIR>` (the three maintenance commands run once and exit without
+  starting the HTTP server)
+- Before upgrading, export a backup with `./guobeng-music-server --base-dir <dir> --export-backup /path/to/empty-dir`;
+  restore with `--base-dir <new-dir> --import-backup /path/to/backup-dir` (the target must be empty and all
+  checksums must match)
 
 Build from source:
 
@@ -153,6 +199,13 @@ The image listens on `0.0.0.0:8000` and `[::]:8000`, keeping configuration and d
 {
   "allow_registration": true,
   "allow_guest": true,
+  "password_min_length": 12,
+  "log_format": "text",
+  "search_max_candidates": 5000,
+  "upload_rate_limit_per_minute": 10,
+  "media_quota_mb": 0,
+  "disk_min_free_mb": 256,
+  "metrics_interval_seconds": 60,
   "backend_port": 8000,
   "host": "127.0.0.1",
   "host_ipv6": "::1"
@@ -162,15 +215,32 @@ The image listens on `0.0.0.0:8000` and `[::]:8000`, keeping configuration and d
 - `allow_registration`: whether registration is open. When disabled, anonymous registration returns 403, while root
   can still call the register endpoint with its token to create accounts
 - `allow_guest`: whether guests may access the API. When disabled, every endpoint except login / register / refresh
-  requires a token
+  requires a token (the `/health` and `/healthz` probes are always public)
+- `password_min_length`: minimum password length (8–128, default 12); can also be set with
+  `MUSIC_SERVER_PASSWORD_MIN_LENGTH`, which takes precedence
+- `log_format`: `text` (default) or `json`; `LOG_FORMAT` takes precedence; logs always go to `data/server.log` only
+- `search_max_candidates`: fuzzy search candidate cap (100–100000, default 5000); `MUSIC_SERVER_SEARCH_MAX_CANDIDATES` wins
+- `upload_rate_limit_per_minute`: uploads per IP per minute (0–600, 0 disables, default 10);
+  `MUSIC_SERVER_UPLOAD_RATE_LIMIT` wins
+- `media_quota_mb`: media directory quota in MB (0 = unlimited); `MUSIC_SERVER_MEDIA_QUOTA_MB` wins
+- `disk_min_free_mb`: minimum free disk space required for uploads in MB (0 disables, default 256);
+  `MUSIC_SERVER_DISK_MIN_FREE_MB` wins
+- `metrics_interval_seconds`: `data/metrics.json` write interval in seconds (default 60, 0 disables, range 0 or 5–3600);
+  `MUSIC_SERVER_METRICS_INTERVAL_SECONDS` wins
 - Legacy keys `allow_user_audio_upload` and `admin_only_create` have no effect; they are ignored and left untouched in the file
-- Both switches take effect immediately; `backend_port`, `host` and `host_ipv6` are read at startup only
+- The two switches are hot-reloaded within about one second; all other settings are read at startup only
 - `host` accepts an IPv4 address and `host_ipv6` an IPv6 address; an empty string disables that address family, but
   not both
 
 Environment variables: `MUSIC_SERVER_HOST`, `MUSIC_SERVER_HOST_IPV6`, `MUSIC_SERVER_PORT`, `MUSIC_SERVER_SECRET_KEY`,
-`MUSIC_SERVER_CORS_ORIGINS`, `MUSIC_SERVER_DEBUG`, `MUSIC_SERVER_DATA_DIR`,
-`MUSIC_SERVER_ENABLE_DOCS`.
+`MUSIC_SERVER_SECRET_KEY_PREVIOUS`, `MUSIC_SERVER_PASSWORD_MIN_LENGTH`, `MUSIC_SERVER_CORS_ORIGINS`,
+`MUSIC_SERVER_DEBUG`, `MUSIC_SERVER_DATA_DIR`, `LOG_FORMAT`, `MUSIC_SERVER_SEARCH_MAX_CANDIDATES`,
+`MUSIC_SERVER_UPLOAD_RATE_LIMIT`, `MUSIC_SERVER_MEDIA_QUOTA_MB`, `MUSIC_SERVER_DISK_MIN_FREE_MB`,
+`MUSIC_SERVER_METRICS_INTERVAL_SECONDS`.
+
+Key rotation: access tokens carry a `kid` in the JWT header (first 16 hex chars of the key fingerprint). During
+rotation, put old keys in `MUSIC_SERVER_SECRET_KEY_PREVIOUS` (comma-separated) or `data/secret.previous.key`;
+both old and new keys verify tokens during the transition, while only the current key signs new ones.
 
 ### Quick start
 
@@ -179,6 +249,10 @@ All business endpoints live under `/api/v1` and share one response envelope:
 ```json
 { "code": 0, "message": "ok", "data": { } }
 ```
+
+Error responses also carry a stable `error` code and `request_id`, and every response has `X-API-Version: v1`.
+See [`docs/api/`](docs/api/README.md) for the full contract (including the error-code dictionary and versioning /
+deprecation policy).
 
 Log in to obtain tokens:
 
@@ -216,8 +290,7 @@ curl -X DELETE http://127.0.0.1:8000/api/v1/users/<uuid> \
   -H "Authorization: Bearer <root_access_token>"
 ```
 
-For the complete contract, fields and error codes see [`docs/API.md`](docs/API.md); once running, `http://<backend>/docs`
-also serves the entry point.
+For the complete contract, fields and error codes see [`docs/api/`](docs/api/README.md), split by module.
 
 ## Icon copyright
 

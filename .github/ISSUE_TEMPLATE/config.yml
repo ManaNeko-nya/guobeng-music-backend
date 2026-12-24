@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞报告（私密）
+    url: https://github.com/ManaNeko-nya/guobeng-music-backend/security/advisories/new
+    about: 请勿在公开 issue 中披露安全漏洞细节，改用 GitHub 私密安全公告。
+  - name: 接口文档
+    url: https://github.com/ManaNeko-nya/guobeng-music-backend/tree/main/docs/api
+    about: 提问前先查阅仓库内的接口与配置文档。

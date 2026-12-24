@@ -1,0 +1,34 @@
+# cargo-deny 配置：供应链与许可证检查（CI security.yml 执行 `cargo deny check`）
+# 许可证集合由 `cargo metadata` 统计当前依赖后确定，新增依赖若引入其它许可证需同步更新本文件与 THIRD_PARTY_NOTICES.md。
+
+[advisories]
+yanked = "warn"
+ignore = []
+
+[licenses]
+# 允许的许可证表达式（依赖只要满足其中任一即可）
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unlicense",
+    "BSL-1.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+# 重复依赖仅告警，不阻断构建（例如多个 windows-sys 版本来自不同传递依赖）
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

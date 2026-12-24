@@ -1,0 +1,7 @@
+# 默认负责人：所有路径的改动在 PR 中自动请求维护者审查
+* @ManaNeko-nya
+
+# 安全与供应链配置
+/.github/ @ManaNeko-nya
+/SECURITY.md @ManaNeko-nya
+/deny.toml @ManaNeko-nya

@@ -1,12 +1,16 @@
 //! Guobeng Music Server 后端（Rust 版）：艺人 / 专辑 / 歌曲 / 歌词 / 收藏 / 历史 / 账户。
 
+mod backup;
+mod cursor;
 mod db;
 mod dto;
 mod error;
 mod extract;
+mod fileutil;
 mod hydrate;
 mod lyrics;
 mod media;
+mod metrics;
 #[allow(dead_code)]
 mod models;
 mod payload;
@@ -22,6 +26,9 @@ mod state;
 mod timeutil;
 mod view_dedup;
 
+#[cfg(test)]
+mod tests;
+
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -31,10 +38,9 @@ use std::{
 
 use axum::{
     extract::State,
-    http::{header, HeaderName, HeaderValue, Method, Request, StatusCode},
+    http::{HeaderName, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
     Router,
 };
 use clap::Parser;
@@ -50,7 +56,8 @@ use crate::media::{verify_media_query, MediaLinkError};
 use crate::runtime_config::RuntimeConfig;
 use crate::security::{hash_password, LoginRateLimiter};
 use crate::settings::{
-    ensure_config, Overrides, Settings, API_PREFIX, API_VERSION, APP_NAME,
+    ensure_config, Overrides, Settings, API_PREFIX, API_VERSION, API_VERSION_TAG, APP_NAME,
+    SUPPORTED_API_VERSIONS,
 };
 use crate::state::AppState;
 
@@ -75,12 +82,18 @@ struct Cli {
     /// 调试模式：输出访问日志
     #[arg(long)]
     debug: bool,
-    /// 关闭 /docs 说明页
-    #[arg(long)]
-    no_docs: bool,
     /// 只初始化数据库与 root 账户后退出
     #[arg(long)]
     init_only: bool,
+    /// 扫描缺少文件哈希的本地音频，补算 MD5 与 SHA-256 后退出
+    #[arg(long)]
+    backfill_hashes: bool,
+    /// 导出备份（数据库一致性快照 + 媒体文件 + manifest.json）到指定空目录后退出
+    #[arg(long, value_name = "DIR")]
+    export_backup: Option<PathBuf>,
+    /// 从指定备份目录导入到当前 data 目录（要求目标为空）后退出
+    #[arg(long, value_name = "DIR")]
+    import_backup: Option<PathBuf>,
 }
 
 fn main() {
@@ -106,9 +119,8 @@ fn run() -> Result<(), String> {
         host_ipv6: cli.host_ipv6.clone(),
         port: cli.port,
         debug: cli.debug,
-        enable_docs: !cli.no_docs,
     })?;
-    let _log_guard = init_tracing(settings.debug, &settings.data_dir);
+    let _log_guard = init_tracing(settings.debug, &settings.log_format, &settings.data_dir);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -117,7 +129,42 @@ fn run() -> Result<(), String> {
 
     runtime.block_on(async move {
         ensure_config(&settings.base_dir);
+        if let Some(source) = cli.import_backup.clone() {
+            let report = crate::backup::import_backup(&settings, &source).await?;
+            let pool = db::init(&settings).await?;
+            if let Some(account) = ensure_root_account(&pool, &settings).await? {
+                println!("{}", root_notice(&account));
+            }
+            println!(
+                "备份导入完成：数据库 {} 字节，媒体 {} 个文件 / {} 字节，已执行数据库迁移。",
+                report.database_bytes, report.media_files, report.media_bytes
+            );
+            return Ok(());
+        }
         let pool = db::init(&settings).await?;
+        if let Some(target) = cli.export_backup.clone() {
+            let report = crate::backup::export_backup(&settings, &pool, &target).await?;
+            println!(
+                "备份导出完成：目录 {}，数据库 {} 字节，媒体 {} 个文件 / {} 字节。",
+                target.display(),
+                report.database_bytes,
+                report.media_files,
+                report.media_bytes
+            );
+            return Ok(());
+        }
+        if cli.backfill_hashes {
+            let summary = crate::media::backfill_track_hashes(&pool, &settings).await?;
+            println!(
+                "哈希补算完成：扫描 {} 首，更新 {} 首，跳过外链/无本地路径 {} 首，文件缺失 {} 首，失败 {} 首。",
+                summary.scanned,
+                summary.updated,
+                summary.skipped_external,
+                summary.skipped_missing,
+                summary.failed
+            );
+            return Ok(());
+        }
         let account = ensure_root_account(&pool, &settings).await?;
         if let Some(account) = &account {
             println!("{}", root_notice(account));
@@ -141,10 +188,15 @@ fn run() -> Result<(), String> {
     })
 }
 
-/// 日志非阻塞写入 `data/server.log`：
+/// 日志只写入本地文件 `data/server.log`（不对外提供任何 HTTP 日志接口）：
 /// 请求线程只把日志事件丢进有界队列，队列满就丢弃，绝不等待磁盘或终端。
 /// 这样即使 stdout/文件系统卡住，业务请求也不会被日志拖死。
-fn init_tracing(debug: bool, data_dir: &std::path::Path) -> Option<WorkerGuard> {
+/// `LOG_FORMAT=json` 时每行输出一个 JSON 对象，便于日志系统采集。
+fn init_tracing(
+    debug: bool,
+    log_format: &str,
+    data_dir: &std::path::Path,
+) -> Option<WorkerGuard> {
     let filter = || {
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             if debug {
@@ -154,6 +206,7 @@ fn init_tracing(debug: bool, data_dir: &std::path::Path) -> Option<WorkerGuard> 
             }
         })
     };
+    let json = log_format.eq_ignore_ascii_case("json");
     let log_path = data_dir.join("server.log");
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -165,12 +218,16 @@ fn init_tracing(debug: bool, data_dir: &std::path::Path) -> Option<WorkerGuard> 
                 .lossy(true)
                 .buffered_lines_limit(16 * 1024)
                 .finish(file);
-            let _ = tracing_subscriber::fmt()
+            let builder = tracing_subscriber::fmt()
                 .with_env_filter(filter())
                 .with_target(false)
                 .with_ansi(false)
-                .with_writer(writer)
-                .try_init();
+                .with_writer(writer);
+            if json {
+                let _ = builder.event_format(JsonLogFormatter).try_init();
+            } else {
+                let _ = builder.try_init();
+            }
             Some(guard)
         }
         Err(err) => {
@@ -183,13 +240,102 @@ fn init_tracing(debug: bool, data_dir: &std::path::Path) -> Option<WorkerGuard> 
                 .lossy(true)
                 .buffered_lines_limit(1024)
                 .finish(std::io::sink());
-            let _ = tracing_subscriber::fmt()
+            let builder = tracing_subscriber::fmt()
                 .with_env_filter(filter())
                 .with_target(false)
-                .with_writer(writer)
-                .try_init();
+                .with_writer(writer);
+            if json {
+                let _ = builder.event_format(JsonLogFormatter).try_init();
+            } else {
+                let _ = builder.try_init();
+            }
             Some(guard)
         }
+    }
+}
+
+/// 自定义 JSON 日志格式器：不引入额外依赖，把 tracing 事件序列化为单行 JSON。
+struct JsonLogFormatter;
+
+struct JsonFieldVisitor(serde_json::Map<String, serde_json::Value>);
+
+impl tracing::field::Visit for JsonFieldVisitor {
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        self.0.insert(field.name().to_string(), serde_json::json!(value));
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.0.insert(field.name().to_string(), serde_json::json!(value));
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.0.insert(field.name().to_string(), serde_json::json!(value));
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.0.insert(field.name().to_string(), serde_json::json!(value));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().to_string(), serde_json::json!(value));
+    }
+
+    fn record_error(
+        &mut self,
+        field: &tracing::field::Field,
+        value: &(dyn std::error::Error + 'static),
+    ) {
+        self.0
+            .insert(field.name().to_string(), serde_json::json!(value.to_string()));
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(
+            field.name().to_string(),
+            serde_json::json!(format!("{value:?}")),
+        );
+    }
+}
+
+impl<S, N> tracing_subscriber::fmt::format::FormatEvent<S, N> for JsonLogFormatter
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    N: for<'a> tracing_subscriber::fmt::format::FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        _ctx: &tracing_subscriber::fmt::FmtContext<'_, S, N>,
+        mut writer: tracing_subscriber::fmt::format::Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        let metadata = event.metadata();
+        let mut visitor = JsonFieldVisitor(serde_json::Map::new());
+        event.record(&mut visitor);
+        let mut object = serde_json::Map::new();
+        object.insert(
+            "timestamp".to_string(),
+            serde_json::json!(chrono::Utc::now()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+        );
+        object.insert(
+            "level".to_string(),
+            serde_json::json!(metadata.level().as_str()),
+        );
+        object.insert(
+            "target".to_string(),
+            serde_json::json!(metadata.target()),
+        );
+        for (key, value) in visitor.0 {
+            if object.contains_key(&key) {
+                object.insert(format!("field.{key}"), value);
+            } else {
+                object.insert(key, value);
+            }
+        }
+        let text = serde_json::to_string(&serde_json::Value::Object(object))
+            .map_err(|_| std::fmt::Error)?;
+        writer.write_str(&text)?;
+        writer.write_char('\n')
     }
 }
 
@@ -231,6 +377,7 @@ async fn ensure_root_account(
     let secret = password.clone();
     let password_hash = tokio::task::spawn_blocking(move || hash_password(&secret))
         .await
+        .map_err(|err| format!("密码处理失败：{err}"))?
         .map_err(|err| format!("密码处理失败：{err}"))?;
     let now = timeutil::now_text();
     sqlx::query(
@@ -245,24 +392,30 @@ async fn ensure_root_account(
     .await
     .map_err(|err| format!("创建 root 账户失败：{err}"))?;
 
+    // root_password.txt 只放纯密码，方便脚本 `cat` 直接读取；说明单独放 notice 文件。
     let file = settings.data_dir.join("root_password.txt");
-    let content = format!(
+    let notice_file = settings.data_dir.join("root_password.notice.txt");
+    std::fs::write(&file, format!("{password}\n"))
+        .map_err(|err| format!("写入密码文件失败：{err}"))?;
+    let notice = format!(
         "{APP_NAME} root 账户（首次启动自动生成）\n\
          用户名: root\n\
-         密码: {password}\n\
          创建时间: {}\n\n\
          说明：\n\
          1. root 与普通账户一样可从任意地址登录；\n\
          2. 强烈建议另建一个 admin 账户日常使用，不要长期使用 root；\n\
-         3. 登录后请尽快修改密码，并删除本文件；\n\
+         3. 登录后请尽快修改密码，并删除 root_password.txt 与 root_password.notice.txt；\n\
          4. 若忘记密码，可删除数据库后重新初始化。\n",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
     );
-    std::fs::write(&file, content).map_err(|err| format!("写入密码文件失败：{err}"))?;
+    std::fs::write(&notice_file, notice)
+        .map_err(|err| format!("写入密码说明文件失败：{err}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+        for path in [&file, &notice_file] {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
     }
 
     Ok(Some(RootAccount {
@@ -301,7 +454,13 @@ async fn prune_refresh_tokens(pool: &SqlitePool) {
 }
 
 fn cors_layer(settings: &Settings) -> CorsLayer {
-    let exposed = [HeaderName::from_static("x-request-id")];
+    let exposed = [
+        HeaderName::from_static("x-request-id"),
+        HeaderName::from_static("x-api-version"),
+        HeaderName::from_static("deprecation"),
+        HeaderName::from_static("sunset"),
+        HeaderName::from_static("link"),
+    ];
     if settings.cors_origins.iter().any(|origin| origin == "*") {
         return CorsLayer::new()
             .allow_origin(Any)
@@ -326,7 +485,8 @@ fn cors_layer(settings: &Settings) -> CorsLayer {
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 游客关闭时的全局门禁。登录流程本身（含刷新令牌）必须放行，
-/// 否则 access token 过期后无法续期，只能反复重新登录。
+/// 否则 access token 过期后无法续期，只能反复重新登录；
+/// 健康探针 `/health`、`/healthz` 也必须始终放行，否则容器编排会反复重启。
 async fn guest_gate(
     State(state): State<AppState>,
     request: Request<axum::body::Body>,
@@ -338,7 +498,11 @@ async fn guest_gate(
     let path = request.uri().path();
     if matches!(
         path,
-        "/api/v1/auth/login" | "/api/v1/auth/register" | "/api/v1/auth/refresh"
+        "/api/v1/auth/login"
+            | "/api/v1/auth/register"
+            | "/api/v1/auth/refresh"
+            | "/health"
+            | "/healthz"
     ) {
         return next.run(request).await;
     }
@@ -350,13 +514,15 @@ async fn guest_gate(
             &state.settings.secret_key,
         ) {
             Ok(()) => next.run(Request::from_parts(parts, body)).await,
-            Err(MediaLinkError::Expired) => {
-                AppError::forbidden("媒体链接已过期，请重新获取").into_response()
-            }
-            Err(MediaLinkError::Invalid) => AppError::forbidden("媒体链接无效").into_response(),
-            Err(MediaLinkError::Missing) => {
-                AppError::unauthorized("请使用媒体签名链接访问").into_response()
-            }
+            Err(MediaLinkError::Expired) => AppError::forbidden("媒体链接已过期，请重新获取")
+                .with_error_code("media_link_expired")
+                .into_response(),
+            Err(MediaLinkError::Invalid) => AppError::forbidden("媒体链接无效")
+                .with_error_code("media_link_invalid")
+                .into_response(),
+            Err(MediaLinkError::Missing) => AppError::unauthorized("请使用媒体签名链接访问")
+                .with_error_code("media_link_missing")
+                .into_response(),
         };
     }
     match load_user(&parts, &state).await {
@@ -366,6 +532,76 @@ async fn guest_gate(
         }
         None => AppError::unauthorized("请先登录").into_response(),
     }
+}
+
+/// 旧 `md5` 参数的弃用截止时间（HTTP-date，写入 `Sunset` 响应头）。
+const MD5_SUNSET_HTTP_DATE: &str = "Wed, 30 Jun 2027 23:59:59 GMT";
+const DEPRECATION_DOC_LINK: &str =
+    "<https://github.com/ManaNeko-nya/guobeng-music-backend/blob/main/docs/api/15-%E7%89%88%E6%9C%AC%E4%B8%8E%E5%BC%83%E7%94%A8%E7%AD%96%E7%95%A5.md>; rel=\"deprecation\"";
+
+/// 请求带了 `X-API-Version` 但不是受支持版本时返回 None 表示拒绝（406）。
+fn request_api_version_ok(headers: &axum::http::HeaderMap) -> bool {
+    match headers
+        .get("x-api-version")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => true,
+        Some(raw) => SUPPORTED_API_VERSIONS
+            .iter()
+            .any(|supported| raw.eq_ignore_ascii_case(supported)),
+    }
+}
+
+/// 是否使用了已弃用的 `md5` 查询参数（/api/v1/tracks?md5=...）。
+fn uses_deprecated_md5_param(path: &str, query: Option<&str>) -> bool {
+    if path != format!("{API_PREFIX}/tracks") {
+        return false;
+    }
+    let Some(query) = query else { return false };
+    query.split('&').any(|pair| {
+        let key = pair.split('=').next().unwrap_or("");
+        key == "md5"
+    })
+}
+
+/// 把 request_id 注入 JSON 错误响应体，客户端无需读响应头也能带上排障标识。
+/// 仅处理 Content-Length 不超过 64KB 的 JSON 错误响应；其余响应原样返回。
+async fn inject_request_id(response: Response, request_id: &str) -> Response {
+    if !response.status().is_client_error() && !response.status().is_server_error() {
+        return response;
+    }
+    let is_json = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.to_ascii_lowercase().starts_with("application/json"))
+        .unwrap_or(false);
+    if !is_json {
+        return response;
+    }
+
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
+        return Response::from_parts(parts, axum::body::Body::empty());
+    };
+    let rewritten = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(serde_json::Value::Object(mut map)) if map.contains_key("code") => {
+            map.insert(
+                "request_id".to_string(),
+                serde_json::Value::String(request_id.to_string()),
+            );
+            serde_json::to_vec(&serde_json::Value::Object(map)).ok()
+        }
+        _ => None,
+    };
+    let payload = rewritten.unwrap_or(bytes.to_vec());
+    parts.headers.remove(axum::http::header::TRANSFER_ENCODING);
+    if let Ok(value) = HeaderValue::from_str(&payload.len().to_string()) {
+        parts.headers.insert(axum::http::header::CONTENT_LENGTH, value);
+    }
+    Response::from_parts(parts, axum::body::Body::from(payload))
 }
 
 async fn request_context(
@@ -382,10 +618,23 @@ async fn request_context(
         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
     let method = request.method().clone();
     let path = request.uri().path().to_string();
+    let query = request.uri().query().map(|value| value.to_string());
     let started = Instant::now();
     let streaming_upload = path.contains("/upload") || path.contains("/audio");
+    let version_ok = request_api_version_ok(request.headers());
+    let deprecated_md5 = uses_deprecated_md5_param(&path, query.as_deref());
 
-    let mut response = if streaming_upload {
+    let mut response = if !version_ok {
+        AppError::new(
+            StatusCode::NOT_ACCEPTABLE,
+            format!(
+                "不支持的 API 版本，仅支持：{}",
+                SUPPORTED_API_VERSIONS.join(", ")
+            ),
+        )
+        .with_error_code("unsupported_api_version")
+        .into_response()
+    } else if streaming_upload {
         next.run(request).await
     } else {
         match tokio::time::timeout(REQUEST_TIMEOUT, next.run(request)).await {
@@ -397,13 +646,26 @@ async fn request_context(
                     path,
                     request_id
                 );
-                AppError::new(StatusCode::GATEWAY_TIMEOUT, "请求处理超时").into_response()
+                AppError::new(StatusCode::GATEWAY_TIMEOUT, "请求处理超时")
+                    .with_error_code("request_timeout")
+                    .into_response()
             }
         }
     };
 
+    response = inject_request_id(response, &request_id).await;
+
     if let Ok(value) = HeaderValue::from_str(&request_id) {
         response.headers_mut().insert("x-request-id", value);
+    }
+    response
+        .headers_mut()
+        .insert("x-api-version", HeaderValue::from_static(API_VERSION_TAG));
+    if deprecated_md5 {
+        let headers = response.headers_mut();
+        headers.insert("deprecation", HeaderValue::from_static("true"));
+        headers.insert("sunset", HeaderValue::from_static(MD5_SUNSET_HTTP_DATE));
+        headers.insert("link", HeaderValue::from_static(DEPRECATION_DOC_LINK));
     }
     let headers = response.headers_mut();
     for (name, value) in [
@@ -416,74 +678,56 @@ async fn request_context(
         }
     }
 
+    let elapsed = started.elapsed();
+    state.metrics.record_request(response.status().as_u16(), elapsed);
     if state.settings.debug {
         tracing::debug!(
             "{} {} -> {} ({:.1} ms) request_id={}",
             method,
             path,
             response.status().as_u16(),
-            started.elapsed().as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1000.0,
             request_id
         );
     }
     response
 }
 
-async fn docs_page() -> impl IntoResponse {
-    let body = format!(
-        "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\">\
-         <title>{APP_NAME} API</title>\
-         <body style=\"font-family:system-ui;max-width:720px;margin:40px auto;line-height:1.7\">\
-         <h1>{APP_NAME} {API_VERSION}</h1>\
-         <p>基础路径：<code>{API_PREFIX}</code>；统一响应：<code>{{\"code\":0,\"message\":\"ok\",\"data\":…}}</code>。</p>\
-         <p>认证：<code>Authorization: Bearer &lt;access_token&gt;</code>。</p>\
-         <p>完整接口契约见仓库 <code>docs/API.md</code>。</p>\
-         </body></html>"
-    );
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        body,
-    )
-}
-
 async fn serve(pool: SqlitePool, settings: Settings) -> Result<(), String> {
     let settings = Arc::new(settings);
     let runtime = Arc::new(RuntimeConfig::new(settings.config_path()));
     runtime.start_watch();
+    let limiter = Arc::new(LoginRateLimiter::new(
+        pool.clone(),
+        settings.login_max_attempts,
+        settings.login_window_seconds,
+        settings.lock_seconds,
+    ));
+    let ip_limiter = Arc::new(LoginRateLimiter::new(
+        pool.clone(),
+        settings.login_max_attempts.saturating_mul(4),
+        settings.login_window_seconds,
+        settings.lock_seconds,
+    ));
+    let upload_throttle = Arc::new(crate::security::UploadThrottle::new(
+        pool.clone(),
+        settings.upload_rate_limit_per_minute,
+    ));
     let state = AppState {
         db: pool,
         runtime,
-        limiter: Arc::new(LoginRateLimiter::new(
-            settings.login_max_attempts,
-            settings.login_window_seconds,
-            settings.lock_seconds,
-        )),
-        ip_limiter: Arc::new(LoginRateLimiter::new(
-            settings.login_max_attempts.saturating_mul(4),
-            settings.login_window_seconds,
-            settings.lock_seconds,
-        )),
+        limiter,
+        ip_limiter,
+        upload_throttle,
         settings: settings.clone(),
         password_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        upload_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         view_dedup: Arc::new(crate::view_dedup::ViewDedup::new(Duration::from_secs(600))),
+        metrics: Arc::new(crate::metrics::Metrics::new()),
     };
 
-    let mut router = Router::new()
-        .nest(API_PREFIX, routes::api_router())
-        .merge(routes::media::router())
-        .merge(routes::health::router());
-    if settings.enable_docs {
-        router = router.route("/docs", get(docs_page));
-    }
-
-    let app = router
-        .fallback(not_found)
-        .method_not_allowed_fallback(method_not_allowed)
-        .layer(middleware::from_fn_with_state(state.clone(), guest_gate))
-        .layer(middleware::from_fn_with_state(state.clone(), request_context))
-        .layer(cors_layer(&settings))
-        .with_state(state);
+    crate::metrics::spawn_writer(state.clone());
+    let app = build_app(state, &settings);
 
     let addresses = listen_addresses(&settings);
     let listeners = bind_listeners(&addresses, settings.port).await?;
@@ -535,6 +779,20 @@ async fn serve(pool: SqlitePool, settings: Settings) -> Result<(), String> {
 
     tracing::info!("服务已停止");
     Ok(())
+}
+
+fn build_app(state: AppState, settings: &crate::settings::Settings) -> Router {
+    let router = Router::new()
+        .nest(API_PREFIX, routes::api_router())
+        .merge(routes::media::router())
+        .merge(routes::health::router());
+    router
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(middleware::from_fn_with_state(state.clone(), guest_gate))
+        .layer(middleware::from_fn_with_state(state.clone(), request_context))
+        .layer(cors_layer(settings))
+        .with_state(state)
 }
 
 fn listen_addresses(settings: &crate::settings::Settings) -> Vec<String> {

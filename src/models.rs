@@ -76,6 +76,7 @@ pub struct TrackRow {
     pub audio_url: Option<String>,
     pub file_size: Option<i64>,
     pub file_md5: Option<String>,
+    pub file_sha256: Option<String>,
     pub duration_sec: Option<f64>,
     pub lyrics: Option<String>,
     pub created_at: String,

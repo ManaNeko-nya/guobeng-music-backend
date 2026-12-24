@@ -1,0 +1,84 @@
+name: security
+
+# 供应链与安全检查：
+#   - cargo audit：RustSec 漏洞库扫描
+#   - cargo deny：许可证、重复依赖、来源检查（配置见 deny.toml）
+#   - SBOM：生成 CycloneDX JSON 并作为构建产物上传
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  schedule:
+    # 每周一 03:00 UTC 自动巡检
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  audit:
+    name: cargo-audit
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 安装 cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: 扫描已知漏洞
+        run: cargo audit
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 安装 cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: 检查许可证 / 依赖 / 来源
+        run: cargo deny check
+
+  sbom:
+    name: sbom-cyclonedx
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 准备 Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -vV
+
+      - name: 安装 cargo-cyclonedx
+        run: cargo install cargo-cyclonedx --locked
+
+      - name: 生成 CycloneDX SBOM
+        run: |
+          cargo cyclonedx --format json
+          mkdir -p dist
+          SBOM=$(find . \( -path ./target -prune \) -o -name '*.cdx.json' -print -quit)
+          if [ -z "$SBOM" ]; then
+            SBOM=$(find target -name '*.cdx.json' -print -quit)
+          fi
+          test -n "$SBOM"
+          cp "$SBOM" dist/sbom.cdx.json
+          ls -lh dist/sbom.cdx.json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sbom
+          path: dist/sbom.cdx.json
+          if-no-files-found: error

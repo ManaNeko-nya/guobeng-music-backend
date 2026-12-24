@@ -7,6 +7,7 @@ use axum::{
 };
 use serde::Deserialize;
 
+use crate::cursor::{self, Cursor, CursorKey, Direction};
 use crate::dto::{Page, UserAdminOut, UserPrivate, UserPublic};
 use crate::error::{ok, ApiResult, AppError};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, ClientInfo, CurrentUser, Pagination};
@@ -38,6 +39,8 @@ pub fn router() -> Router<AppState> {
 struct UserListQuery {
     #[serde(default)]
     q: String,
+    #[serde(default)]
+    cursor: Option<String>,
 }
 
 async fn list_users(
@@ -47,6 +50,7 @@ async fn list_users(
     ApiQuery(query): ApiQuery<UserListQuery>,
 ) -> ApiResult<crate::error::ApiOk<Page<UserAdminOut>>> {
     require_root(&actor)?;
+    let cursor = cursor::parse_cursor(query.cursor.as_deref())?;
     let keyword = query.q.trim();
     let (filter, mut params) = if keyword.is_empty() {
         (String::new(), Vec::new())
@@ -61,14 +65,42 @@ async fn list_users(
     let total = bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &params)
         .fetch_one(&state.db)
         .await?;
-    let sql = format!("SELECT * FROM users {filter} ORDER BY id ASC LIMIT ? OFFSET ?");
-    params.push(Param::Int(pagination.page_size));
-    params.push(Param::Int(pagination.offset()));
-    let rows = bind_all(sqlx::query_as::<_, UserRow>(&sql), &params)
+    let mut page_sql = format!("SELECT * FROM users");
+    let mut where_sql = filter;
+    if let Some(cursor) = cursor.as_ref() {
+        cursor.validate_kind("none")?;
+        let condition =
+            cursor::keyset_condition("", "id", Direction::Asc, cursor, &mut params)?;
+        if where_sql.is_empty() {
+            where_sql = format!("WHERE {condition}");
+        } else {
+            where_sql.push_str(" AND ");
+            where_sql.push_str(&condition);
+        }
+        page_sql.push_str(&format!(" {where_sql} ORDER BY id ASC LIMIT ?"));
+        params.push(Param::Int(pagination.page_size + 1));
+    } else {
+        page_sql.push_str(&format!(" {where_sql} ORDER BY id ASC LIMIT ? OFFSET ?"));
+        params.push(Param::Int(pagination.page_size + 1));
+        params.push(Param::Int(pagination.offset()));
+    }
+    let mut rows = bind_all(sqlx::query_as::<_, UserRow>(&page_sql), &params)
         .fetch_all(&state.db)
         .await?;
+    let mut has_more = false;
+    if rows.len() as i64 > pagination.page_size {
+        rows.truncate(pagination.page_size.max(0) as usize);
+        has_more = true;
+    }
+    let next_cursor = if has_more {
+        rows.last().map(|last| Cursor::new(last.id, CursorKey::None).encode())
+    } else {
+        None
+    };
     let items = rows.iter().map(UserAdminOut::from).collect();
-    Ok(ok(Page::new(items, total, pagination.page, pagination.page_size)))
+    Ok(ok(
+        Page::new(items, total, pagination.page, pagination.page_size).with_cursor(next_cursor),
+    ))
 }
 
 async fn read_me(CurrentUser(user): CurrentUser) -> ApiResult<crate::error::ApiOk<UserPrivate>> {
@@ -140,14 +172,14 @@ async fn change_password(
     ApiJson(payload): ApiJson<PasswordChangeRequest>,
 ) -> ApiResult<crate::error::ApiOk<serde_json::Value>> {
     let key = format!("password|{}|{}", user.id, client.ip);
-    let locked = state.limiter.locked_seconds(&key);
+    let locked = state.limiter.locked_seconds(&key).await?;
     if locked > 0 {
         return Err(
             AppError::rate_limited(format!("原密码错误次数过多，请 {locked} 秒后重试"))
                 .with_retry_after(locked as u64),
         );
     }
-    payload.validate()?;
+    payload.validate(state.settings.password_min_length)?;
 
     let matched = verify_password_guarded(
         &state,
@@ -156,7 +188,7 @@ async fn change_password(
     )
     .await?;
     if !matched {
-        state.limiter.register_failure(&key);
+        state.limiter.register_failure(&key).await?;
         return Err(AppError::unauthorized("原密码不正确"));
     }
     if let Err(message) =
@@ -184,7 +216,7 @@ async fn change_password(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    state.limiter.register_success(&key);
+    state.limiter.register_success(&key).await?;
 
     tracing::info!("用户修改密码成功 user={}，刷新令牌已全部吊销", user.uuid);
     Ok(ok(serde_json::json!({ "changed": true })))

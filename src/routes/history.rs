@@ -6,13 +6,17 @@ use axum::{
     Router,
 };
 
+use serde::Deserialize;
+
+use crate::cursor::{self, Cursor, CursorKey, Direction};
 use crate::dto::{history_out, HistoryOut, Page};
 use crate::error::{ok, ApiResult, AppError};
-use crate::extract::{ApiJson, ApiPath, CurrentUser, Pagination};
+use crate::extract::{ApiJson, ApiPath, ApiQuery, CurrentUser, Pagination};
 use crate::hydrate;
 use crate::models::HistoryRow;
 use crate::payload::HistoryUpsert;
 use crate::services::{visible_album, visible_track};
+use crate::sqlutil::{bind_all, Param};
 use crate::state::AppState;
 use crate::timeutil::now_text;
 
@@ -29,30 +33,71 @@ fn visible_history_sql() -> String {
     crate::services::visible_album_of_track_sql("h.track_id")
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct HistoryQuery {
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
 async fn list_history(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     pagination: Pagination,
+    ApiQuery(query): ApiQuery<HistoryQuery>,
 ) -> ApiResult<crate::error::ApiOk<Page<HistoryOut>>> {
+    let cursor = cursor::parse_cursor(query.cursor.as_deref())?;
     let admin = if user.is_admin() { 1 } else { 0 };
     let filter = format!("WHERE h.user_id = ? AND {}", visible_history_sql());
-    let total: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM listen_history h {filter}"))
-        .bind(user.id)
-        .bind(admin)
-        .fetch_one(&state.db)
-        .await?;
-
-    let rows = sqlx::query_as::<_, HistoryRow>(&format!(
-        "SELECT h.id, h.track_id, h.progress_sec, h.duration_sec, h.completed, h.updated_at
-         FROM listen_history h {filter}
-         ORDER BY h.updated_at DESC, h.id DESC LIMIT ? OFFSET ?"
-    ))
-    .bind(user.id)
-    .bind(admin)
-    .bind(pagination.page_size)
-    .bind(pagination.offset())
-    .fetch_all(&state.db)
+    let base_params = vec![Param::Int(user.id), Param::Int(admin)];
+    let total: i64 = bind_all(
+        sqlx::query_scalar(&format!("SELECT COUNT(*) FROM listen_history h {filter}")),
+        &base_params,
+    )
+    .fetch_one(&state.db)
     .await?;
+
+    let mut page_filter = filter;
+    let mut params = base_params;
+    let mut page_sql = String::from(
+        "SELECT h.id, h.track_id, h.progress_sec, h.duration_sec, h.completed, h.updated_at
+         FROM listen_history h",
+    );
+    if let Some(cursor) = cursor.as_ref() {
+        cursor.validate_kind("text")?;
+        let condition = cursor::keyset_condition(
+            "h.updated_at",
+            "h.id",
+            Direction::Desc,
+            cursor,
+            &mut params,
+        )?;
+        page_filter.push_str(" AND ");
+        page_filter.push_str(&condition);
+        page_sql.push_str(&format!(
+            " {page_filter} ORDER BY h.updated_at DESC, h.id DESC LIMIT ?"
+        ));
+        params.push(Param::Int(pagination.page_size + 1));
+    } else {
+        page_sql.push_str(&format!(
+            " {page_filter} ORDER BY h.updated_at DESC, h.id DESC LIMIT ? OFFSET ?"
+        ));
+        params.push(Param::Int(pagination.page_size + 1));
+        params.push(Param::Int(pagination.offset()));
+    }
+    let mut rows = bind_all(sqlx::query_as::<_, HistoryRow>(&page_sql), &params)
+        .fetch_all(&state.db)
+        .await?;
+    let mut has_more = false;
+    if rows.len() as i64 > pagination.page_size {
+        rows.truncate(pagination.page_size.max(0) as usize);
+        has_more = true;
+    }
+    let next_cursor = if has_more {
+        rows.last()
+            .map(|last| Cursor::new(last.id, CursorKey::Text(last.updated_at.clone())).encode())
+    } else {
+        None
+    };
 
     let ids: Vec<i64> = rows.iter().map(|row| row.track_id).collect();
     let mut tracks = hydrate::tracks_with_album(&state.db, &ids).await?;
@@ -60,7 +105,9 @@ async fn list_history(
         .iter()
         .map(|row| history_out(row, tracks.remove(&row.track_id)))
         .collect();
-    Ok(ok(Page::new(items, total, pagination.page, pagination.page_size)))
+    Ok(ok(
+        Page::new(items, total, pagination.page, pagination.page_size).with_cursor(next_cursor),
+    ))
 }
 
 async fn find_history(

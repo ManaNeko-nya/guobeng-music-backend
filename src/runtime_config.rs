@@ -1,24 +1,25 @@
 //! 运行时可编辑的业务开关（config.json）。
 //!
-//! 启动后台任务按文件 mtime 轮询，变化后重新读取；请求路径只读内存缓存，不做文件 IO。
+//! 启动后台任务每 1s 读取配置文件并比较内容哈希，内容变化后重新解析；
+//! 请求路径只读内存缓存，不做文件 IO。用内容哈希而不是 mtime，避免文件系统
+//! 时间戳精度过粗时同一刻度内的修改被静默吞掉。
 
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
-use serde_json::Value;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
-use crate::settings::read_config_object;
-
-const REFRESH_INTERVAL: Duration = Duration::from_millis(100);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Flags {
     pub allow_registration: bool,
-    /// 关闭后除登录/注册/刷新外，所有请求（含媒体、/health、/docs）都要求令牌。
+    /// 关闭后除登录/注册/刷新以及公开探活 `/health`、`/healthz` 外，所有请求（含媒体与未知路径）都要求令牌。
     pub allow_guest: bool,
 }
 
@@ -38,7 +39,7 @@ pub struct RuntimeConfig {
 
 #[derive(Default)]
 struct Cache {
-    mtime: Option<SystemTime>,
+    fingerprint: Option<[u8; 32]>,
     flags: Flags,
     saw_error: bool,
 }
@@ -46,13 +47,13 @@ struct Cache {
 impl RuntimeConfig {
     pub fn new(path: PathBuf) -> Self {
         let mut cache = Cache::default();
-        match fs::metadata(&path).and_then(|meta| meta.modified()) {
-            Ok(mtime) => {
-                cache.mtime = Some(mtime);
-                cache.flags = parse_flags(&read_config_object(&path));
+        match read_config(&path) {
+            Ok((fingerprint, flags)) => {
+                cache.fingerprint = Some(fingerprint);
+                cache.flags = flags;
             }
             Err(err) => {
-                tracing::error!("配置文件状态读取失败 {}：{err}", path.display());
+                tracing::error!("{err}");
                 cache.saw_error = true;
             }
         }
@@ -78,35 +79,62 @@ impl RuntimeConfig {
     }
 
     async fn refresh(&self) {
-        let mtime = match tokio::fs::metadata(&self.path).await.and_then(|meta| meta.modified()) {
-            Ok(mtime) => mtime,
+        let path = self.path.clone();
+        let result = tokio::task::spawn_blocking(move || read_config(&path)).await;
+        let (fingerprint, flags) = match result {
+            Ok(Ok(value)) => value,
+            Ok(Err(err)) => {
+                let Ok(mut cache) = self.cache.write() else { return };
+                if !cache.saw_error {
+                    cache.saw_error = true;
+                    tracing::error!("{err}");
+                }
+                return;
+            }
             Err(err) => {
                 let Ok(mut cache) = self.cache.write() else { return };
                 if !cache.saw_error {
                     cache.saw_error = true;
-                    tracing::error!("配置文件状态读取失败 {}：{err}", self.path.display());
+                    tracing::error!("配置文件读取任务异常：{err}");
                 }
                 return;
             }
         };
         if let Ok(cache) = self.cache.read() {
-            if cache.mtime == Some(mtime) && !cache.saw_error {
+            if cache.fingerprint == Some(fingerprint) && !cache.saw_error {
                 return;
             }
         }
-        let path = self.path.clone();
-        let flags = tokio::task::spawn_blocking(move || parse_flags(&read_config_object(&path)))
-            .await
-            .unwrap_or_default();
         if let Ok(mut cache) = self.cache.write() {
-            cache.mtime = Some(mtime);
+            cache.fingerprint = Some(fingerprint);
             cache.flags = flags;
             cache.saw_error = false;
         }
     }
 }
 
-fn parse_flags(map: &serde_json::Map<String, Value>) -> Flags {
+/// 读取配置文件、计算内容哈希并解析业务开关；IO 失败返回 Err（保留上一次有效值）。
+fn read_config(path: &Path) -> Result<([u8; 32], Flags), String> {
+    let bytes = fs::read(path)
+        .map_err(|err| format!("配置文件读取失败 {}：{err}", path.display()))?;
+    let digest = Sha256::digest(&bytes);
+    let mut fingerprint = [0u8; 32];
+    fingerprint.copy_from_slice(&digest);
+    let map = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) => {
+            tracing::error!("配置文件顶层必须是对象，已退回默认值：{}", path.display());
+            Map::new()
+        }
+        Err(err) => {
+            tracing::error!("配置文件解析失败，已退回默认值：{}：{err}", path.display());
+            Map::new()
+        }
+    };
+    Ok((fingerprint, parse_flags(&map)))
+}
+
+fn parse_flags(map: &Map<String, Value>) -> Flags {
     let mut flags = Flags::default();
     for (key, target) in [
         ("allow_registration", &mut flags.allow_registration),

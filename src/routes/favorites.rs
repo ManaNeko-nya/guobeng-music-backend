@@ -9,6 +9,7 @@ use axum::{
 };
 use serde::Deserialize;
 
+use crate::cursor::{self, Cursor, CursorKey, Direction};
 use crate::dto::{FavoriteCheck, FavoriteListOut, FavoriteOut, Page};
 use crate::error::{ok, ApiResult, AppError};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, CurrentUser, Pagination};
@@ -370,6 +371,8 @@ async fn list_ids_of(state: &AppState, favorite_id: i64) -> ApiResult<Vec<i64>> 
 struct FavoriteQuery {
     #[serde(default)]
     list_id: Option<i64>,
+    #[serde(default)]
+    cursor: Option<String>,
 }
 
 async fn list_favorites(
@@ -378,8 +381,9 @@ async fn list_favorites(
     pagination: Pagination,
     ApiQuery(query): ApiQuery<FavoriteQuery>,
 ) -> ApiResult<crate::error::ApiOk<Page<FavoriteOut>>> {
+    let cursor = cursor::parse_cursor(query.cursor.as_deref())?;
     let admin = crate::services::admin_flag(Some(&user));
-    let (from_where, order) = match query.list_id {
+    let (from_where, order, key_expr, direction, id_expr) = match query.list_id {
         Some(list_id) => {
             get_list_or_404(&state, user.id, list_id).await?;
             (
@@ -390,7 +394,10 @@ async fn list_favorites(
                  WHERE fi.list_id = ? AND f.user_id = ?
                    AND (al.is_public = 1 OR ? = 1)"
                     .to_string(),
-                "ORDER BY fi.position, fi.id",
+                "ORDER BY fi.position, f.id",
+                "fi.position",
+                Direction::Asc,
+                "f.id",
             )
         }
         None => (
@@ -400,33 +407,84 @@ async fn list_favorites(
              WHERE f.user_id = ? AND (al.is_public = 1 OR ? = 1)"
                 .to_string(),
             "ORDER BY COALESCE(f.collected_at, f.created_at) DESC, f.id DESC",
+            "COALESCE(f.collected_at, f.created_at)",
+            Direction::Desc,
+            "f.id",
         ),
     };
-    let mut params: Vec<i64> = Vec::with_capacity(4);
+    let mut params: Vec<crate::sqlutil::Param> = Vec::with_capacity(6);
     if let Some(list_id) = query.list_id {
-        params.push(list_id);
+        params.push(crate::sqlutil::Param::Int(list_id));
     }
-    params.extend([user.id, admin]);
+    params.push(crate::sqlutil::Param::Int(user.id));
+    params.push(crate::sqlutil::Param::Int(admin));
 
     let count_sql = format!("SELECT COUNT(*) {from_where}");
-    let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql);
-    for value in &params {
-        count_query = count_query.bind(value);
-    }
-    let total = count_query.fetch_one(&state.db).await?;
-
-    let sql = format!(
-        "SELECT f.id, f.track_id, f.collected_at, f.created_at {from_where} {order} LIMIT ? OFFSET ?"
-    );
-    let mut page_query = sqlx::query_as::<_, FavoriteRow>(&sql);
-    for value in &params {
-        page_query = page_query.bind(value);
-    }
-    let rows = page_query
-        .bind(pagination.page_size)
-        .bind(pagination.offset())
-        .fetch_all(&state.db)
+    let total = crate::sqlutil::bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &params)
+        .fetch_one(&state.db)
         .await?;
+
+    let mut page_where = from_where.clone();
+    let mut page_params = params;
+    let mut sql = format!("SELECT f.id, f.track_id, f.collected_at, f.created_at {from_where}");
+    if let Some(cursor) = cursor.as_ref() {
+        cursor.validate_kind(if query.list_id.is_some() { "int" } else { "text" })?;
+        let condition =
+            cursor::keyset_condition(key_expr, id_expr, direction, cursor, &mut page_params)?;
+        page_where.push_str(" AND ");
+        page_where.push_str(&condition);
+        sql = format!(
+            "SELECT f.id, f.track_id, f.collected_at, f.created_at {page_where} \
+             {order} LIMIT ?"
+        );
+        page_params.push(crate::sqlutil::Param::Int(pagination.page_size + 1));
+    } else {
+        sql = format!(
+            "SELECT f.id, f.track_id, f.collected_at, f.created_at {from_where} \
+             {order} LIMIT ? OFFSET ?"
+        );
+        page_params.push(crate::sqlutil::Param::Int(pagination.page_size + 1));
+        page_params.push(crate::sqlutil::Param::Int(pagination.offset()));
+    }
+    let mut rows = crate::sqlutil::bind_all(
+        sqlx::query_as::<_, FavoriteRow>(&sql),
+        &page_params,
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let mut has_more = false;
+    if rows.len() as i64 > pagination.page_size {
+        rows.truncate(pagination.page_size.max(0) as usize);
+        has_more = true;
+    }
+    let next_cursor = if has_more {
+        match rows.last() {
+            Some(last) => {
+                let key = match query.list_id {
+                    Some(list_id) => {
+                        let position: Option<i64> = sqlx::query_scalar(
+                            "SELECT position FROM favorite_items
+                             WHERE favorite_id = ? AND list_id = ?",
+                        )
+                        .bind(last.id)
+                        .bind(list_id)
+                        .fetch_optional(&state.db)
+                        .await?;
+                        CursorKey::Int(position.unwrap_or(0))
+                    }
+                    None => CursorKey::Text(
+                        last.collected_at
+                            .clone()
+                            .unwrap_or_else(|| last.created_at.clone()),
+                    ),
+                };
+                Some(Cursor::new(last.id, key).encode())
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
 
     let favorite_ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
     let mut memberships: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -459,7 +517,9 @@ async fn list_favorites(
         })
         .collect();
 
-    Ok(ok(Page::new(items, total, pagination.page, pagination.page_size)))
+    Ok(ok(
+        Page::new(items, total, pagination.page, pagination.page_size).with_cursor(next_cursor),
+    ))
 }
 
 async fn prepend_position(exec: &mut sqlx::SqliteConnection, list_id: i64) -> Result<i64, sqlx::Error> {
@@ -688,14 +748,31 @@ async fn check_batch(
     CurrentUser(user): CurrentUser,
     ApiQuery(query): ApiQuery<BatchQuery>,
 ) -> ApiResult<crate::error::ApiOk<Vec<FavoriteCheck>>> {
-    let ids: Vec<i64> = query
-        .track_ids
-        .split(',')
-        .filter_map(|part| part.trim().parse::<i64>().ok())
-        .take(200)
-        .collect();
-    if ids.is_empty() {
+    const MAX_BATCH_TRACK_IDS: usize = 200;
+
+    let raw = query.track_ids.trim();
+    if raw.is_empty() {
         return Ok(ok(Vec::new()));
+    }
+    let mut ids: Vec<i64> = Vec::new();
+    for part in raw.split(',') {
+        let text = part.trim();
+        let track_id = match text.parse::<i64>() {
+            Ok(value) if value >= 1 => value,
+            _ => {
+                return Err(AppError::validation(
+                    "track_ids",
+                    format!("包含非法歌曲 ID：{text}"),
+                ))
+            }
+        };
+        ids.push(track_id);
+        if ids.len() > MAX_BATCH_TRACK_IDS {
+            return Err(AppError::validation(
+                "track_ids",
+                format!("一次最多查询 {MAX_BATCH_TRACK_IDS} 个歌曲 ID"),
+            ));
+        }
     }
 
     let admin = crate::services::admin_flag(Some(&user));

@@ -3,6 +3,98 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，
 版本号使用 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.15.0] - 2026-12-24
+
+### Added
+
+- API 版本化与弃用策略：所有响应带 `X-API-Version: v1`；请求可带 `X-API-Version`，不支持返回 `406`
+  （`error=unsupported_api_version`）；使用已弃用的 `md5` 查询参数时返回 `Deprecation` / `Sunset` / `Link` 头；
+  破坏性变更只进入 `/api/v2`，提前至少 6 个月在 CHANGELOG 声明；新增 `docs/api/15-版本与弃用策略.md`。
+- 错误响应新增稳定机器可读错误码 `error` 与 `request_id`（与响应头 `X-Request-ID` 一致，也会写入日志）；
+  细分错误码覆盖 `db_busy`、`db_pool_timeout`、`upload_busy`、`upload_rate_limited`、
+  `storage_quota_exceeded`、`insufficient_storage`、`media_link_*` 等；新增 `docs/api/16-错误码字典.md`。
+- 音频去重升级为 SHA-256（迁移 `0005_track_sha256.sql` 新增 `tracks.file_sha256` 与索引、
+  `upload_idempotency.sha256`）：上传同时计算 SHA-256 与 MD5，查重与 `GET /tracks?sha256=` 优先使用 SHA-256，
+  同时兼容旧 `file_md5`；上传响应新增 `sha256`，歌曲对象新增 `file_sha256`；新增
+  `--backfill-hashes` 维护命令为历史本地音频补算两个哈希。
+- 上传防护：同一 IP 每分钟上传次数限制（默认 10，0 关闭，事件持久化到 `upload_rate_events`，超过返回 429）、
+  媒体目录总容量配额 `media_quota_mb` 与磁盘最小可用空间水位 `disk_min_free_mb`（不足或超出返回 507）。
+- 模糊搜索候选上限 `search_max_candidates` 可配置（默认 5000，范围 100–100000）。
+- 列表接口新增 keyset 游标分页：`Page<T>` 响应带 `next_cursor`，请求可传 `cursor`（`/tracks`、`/albums`、
+  `/artists` 非 fuzzy 搜索、`/favorites`、`/history`、`/users`、`/tracks/{id}/comments?sort=time`），
+  原 `page` / `page_size` 完全兼容；`fuzzy` 与随机排序不支持 `cursor` 并返回 422。
+- 备份维护命令：`--export-backup <DIR>` 用 `VACUUM INTO` 导出数据库一致性快照、媒体副本与带 SHA-256 校验和的
+  `manifest.json`；`--import-backup <DIR>` 校验路径安全与全部校验和后还原到空目录并执行迁移。
+- 可观测性（仅本地文件，不提供任何 HTTP 接口）：`LOG_FORMAT=json` 输出 JSON Lines 日志到 `data/server.log`；
+  后台按 `metrics_interval_seconds`（默认 60，0 关闭）把请求量、状态码分布、延迟直方图、数据库连接池、
+  存储占用、上传量与密码哈希耗时写入 `data/metrics.json`。
+- 治理与供应链：新增 `SECURITY.md`、`CONTRIBUTING.md`、issue / PR 模板、`CODEOWNERS`、
+  `THIRD_PARTY_NOTICES.md`、`deny.toml`、Dependabot 配置与 `security.yml`（`cargo audit`、`cargo deny`、
+  CycloneDX SBOM）。
+- 版本化数据库迁移：引入 `sqlx::migrate!` 与 `migrations/` 目录，启动时自动执行未应用迁移；
+  0002 迁移清理 2.13.0 遗留的 `artists.owner_id`、`albums.owner_id` 死列与 `ix_artists_owner` 索引。
+- 通用上传支持 `Idempotency-Key` 请求头（同一用户同一 key 重试返回首次结果，不重复落盘）；
+  新增 `upload_idempotency` 表。
+- access token 的 JWT header 带 `kid`；支持通过 `MUSIC_SERVER_SECRET_KEY_PREVIOUS` 或
+  `data/secret.previous.key` 配置轮换过渡期的旧密钥（旧密钥只验签，不签发新令牌）。
+- 集成测试（23 个用例）覆盖：游客门禁与探活、无效令牌 401、分页边界 422、登录/刷新轮换/限流 429
+  及重启后限流保持、权限矩阵、Range 206/416 与路径穿越、批量收藏严格校验、上传幂等、
+  上传 SHA-256 与按 IP 限流、媒体配额与磁盘水位 507、迁移结果、旧 PBKDF2 登录自动升级 Argon2id、
+  默认密码最小长度 12、已移除的文档路由返回 404、API 版本头与错误码 / request_id、MD5 弃用头与 SHA-256 查询、
+  keyset 游标分页（歌曲 / 艺人 / 专辑）、备份导出/导入与校验和拒绝、历史音频哈希补算、指标文件写出且无 HTTP 暴露。
+- GitHub Actions 新增 `cargo test`、macOS（arm64 / x64）与 Termux（aarch64-linux-android）构建，
+  Release 附带 `SHA256SUMS.txt`。
+- 密码哈希新增 Argon2id（标准 PHC 字符串）：新用户与 root 初始密码使用 Argon2id，旧 PBKDF2 哈希
+  仍可登录并在成功后自动 rehash 升级。
+- 密码最小长度 `password_min_length` 可配置（8–128，默认 12），支持 `config.json` 与
+  `MUSIC_SERVER_PASSWORD_MIN_LENGTH`（环境变量优先）。
+- 文档重构：原单文件 `docs/API.md` 拆分为 `docs/api/` 下按模块划分的 14 篇详细文档与索引，
+  补充三个媒体接口的完整入参速查表与 curl 示例、并订正重复上传 409 的触发入口说明。
+
+### Deprecated
+
+- `GET /api/v1/tracks?md5=` 查询参数，以及歌曲对象的 `file_md5`、上传响应的 `md5` 字段：请改用 `sha256`
+  （歌曲对象为 `file_sha256`）；弃用响应头 `Sunset` 为 2027-06-30，将在下一个主版本移除。
+  历史数据可运行 `--backfill-hashes` 补算。
+
+### Removed
+
+- 移除服务端文档页面与 OpenAPI 功能：删除 `/docs`、`/api-docs/openapi.json`、`--no-docs`、
+  `--export-openapi`、`MUSIC_SERVER_ENABLE_DOCS` 及相关依赖；文档只以 `docs/api/` 下的 Markdown 维护。
+  同时将构建产物目录 `dist/` 加入 `.gitignore`。
+
+### Changed
+
+- 版本号提升到 `2.15.0`。
+- 写事务锁冲突重试由 3 次等距改为最多 5 次指数退避（约 20ms 起、上限 500ms）并叠加随机抖动，
+  降低高并发写持续撞锁导致的 503。
+- 文档同步：`docs/api/01-通用约定.md` 增加版本头、错误结构、术语映射、游标分页与日志/指标隐私边界；
+  新增版本与弃用策略、错误码字典两篇；歌曲 / 文件媒体 / 探活 / 数据模型 / 实现与配置等篇同步更新；
+  中英文 README 更新配置项、维护命令、可观测性与版本策略说明。
+
+- 配置热加载：轮询间隔由 100ms 放宽到 1s，改为比较文件内容 SHA-256 哈希，不再依赖 mtime 精度；
+  同时间戳刻度内的修改也会生效。
+- naive 时间输入（如收藏 `collected_at`）按服务所在系统本地时区换算为 UTC，不再直接当 UTC 存储。
+- 登录 / 注册 / 改密限流状态从进程内内存迁移到 SQLite（`rate_limit_failures` / `rate_limit_locks`）：
+  重启不清零，多实例共享同一数据库时共享计数与锁定。
+- 全局上传并发闸门：同时最多处理 2 个上传请求（通用上传、专辑音频上传、换源），超出返回 503 + `Retry-After`。
+- `data/root_password.txt` 改为只写纯密码，用户名、时间与注意事项拆分到
+  `data/root_password.notice.txt`。
+- `/health` 的版本号与曲库规模统计仅对有效管理员令牌返回，`--debug` 不再向匿名/普通用户泄漏。
+- `Cargo.toml` 的 `rust-version` 由不成立的 1.80 修正为 1.85。
+- 文档同步补充公网部署默认值警示、密钥轮换流程与上传幂等 / 并发限制。
+
+### Fixed
+
+- 无效或过期令牌不再静默降级为游客：仅完全不带 `Authorization` 头时按游客处理；带了头但令牌无效、
+  过期或用户已停用一律返回 401。
+- 分页增加页码上限（10000）与 OFFSET 上界：`page` 溢出或超大取值返回 422，不再触发数据库报错 500
+  或深分页扫描拖垮 SQLite。
+- 健康检查不再被 `allow_guest=false` 拦截：`/health` 始终免鉴权；新增永久免鉴权的极简探活 `/healthz`。
+- 批量收藏检查不再静默截断或丢弃非法 ID：非正整数或超过 200 个返回 422（`field=track_ids`）。
+- 通用音频上传先按 MD5 查重，已有相同音频时删除本次文件并返回 409，避免在建设歌曲阶段才发现重复而留下孤儿文件。
+- 修正 `src/hydrate.rs` 中把标签关联列误称为用户 owner 的注释。
+
 ## [2.14.0] - 2026-12-23
 
 ### Added

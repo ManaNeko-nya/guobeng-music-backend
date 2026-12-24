@@ -71,16 +71,16 @@ async fn register(
     }
     let register_key = format!("register|{}", client.ip);
     if !root_caller {
-        let locked = state.limiter.locked_seconds(&register_key);
+        let locked = state.limiter.locked_seconds(&register_key).await?;
         if locked > 0 {
             return Err(
                 AppError::rate_limited(format!("注册请求过于频繁，请 {locked} 秒后重试"))
                     .with_retry_after(locked as u64),
             );
         }
-        state.limiter.register_failure(&register_key);
+        state.limiter.register_failure(&register_key).await?;
     }
-    payload.validate()?;
+    payload.validate(state.settings.password_min_length)?;
     let username = payload.username.trim().to_string();
 
     if let Err(message) =
@@ -146,14 +146,14 @@ async fn login(
     let key = format!("{}|{}", client.ip, account.to_lowercase());
     let ip_key = format!("login-ip|{}", client.ip);
 
-    let locked = state.limiter.locked_seconds(&key);
+    let locked = state.limiter.locked_seconds(&key).await?;
     if locked > 0 {
         return Err(
             AppError::rate_limited(format!("登录失败次数过多，请 {locked} 秒后重试"))
                 .with_retry_after(locked as u64),
         );
     }
-    let ip_locked = state.ip_limiter.locked_seconds(&ip_key);
+    let ip_locked = state.ip_limiter.locked_seconds(&ip_key).await?;
     if ip_locked > 0 {
         return Err(
             AppError::rate_limited(format!("登录尝试过于频繁，请 {ip_locked} 秒后重试"))
@@ -169,8 +169,8 @@ async fn login(
     let Some(user) = user else {
         let dummy = dummy_password_hash().to_string();
         let _ = verify_password_guarded(&state, payload.password.clone(), dummy).await;
-        state.limiter.register_failure(&key);
-        state.ip_limiter.register_failure(&ip_key);
+        state.limiter.register_failure(&key).await?;
+        state.ip_limiter.register_failure(&ip_key).await?;
         tracing::info!("登录失败 account={} ip={}", account, client.ip);
         return Err(AppError::unauthorized("用户名或密码错误"));
     };
@@ -182,8 +182,8 @@ async fn login(
     )
     .await?;
     if !matched {
-        state.limiter.register_failure(&key);
-        state.ip_limiter.register_failure(&ip_key);
+        state.limiter.register_failure(&key).await?;
+        state.ip_limiter.register_failure(&ip_key).await?;
         tracing::info!("登录失败 account={} ip={}", account, client.ip);
         return Err(AppError::unauthorized("用户名或密码错误"));
     }
@@ -191,7 +191,7 @@ async fn login(
         return Err(AppError::unauthorized("账户已被禁用"));
     }
 
-    state.limiter.register_success(&key);
+    state.limiter.register_success(&key).await?;
 
     let mut password_hash = None;
     if needs_rehash(&user.password_hash) {

@@ -8,13 +8,15 @@ use axum::{
 use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use serde::Deserialize;
 
+use crate::cursor::{self, Cursor, CursorKey, Direction};
 use crate::dto::{CommentOut, Page};
 use crate::error::{ok, ApiResult, AppError};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, CurrentUser, OptionalUser, Pagination};
 use crate::models::CommentRow;
 use crate::payload::CommentCreate;
-use crate::repo::{COMMENT_SELECT, fetch_comment};
+use crate::repo::{fetch_comment, COMMENT_SELECT};
 use crate::services::{require_admin, visible_track};
+use crate::sqlutil::{bind_all, Param};
 use crate::state::AppState;
 use crate::timeutil::now_text;
 
@@ -33,6 +35,8 @@ struct CommentQuery {
     sort: Option<String>,
     #[serde(default)]
     seed: Option<i64>,
+    #[serde(default)]
+    cursor: Option<String>,
 }
 
 async fn fetch_comments(state: &AppState, sql: &str, binds: &[i64]) -> ApiResult<Vec<CommentRow>> {
@@ -51,6 +55,14 @@ async fn list_comments(
     ApiQuery(query): ApiQuery<CommentQuery>,
 ) -> ApiResult<crate::error::ApiOk<Page<CommentOut>>> {
     visible_track(&state.db, track_id, user.as_ref()).await?;
+    let cursor = cursor::parse_cursor(query.cursor.as_deref())?;
+    let time_sort = query.sort.as_deref() == Some("time");
+    if cursor.is_some() && !time_sort {
+        return Err(AppError::validation(
+            "query.cursor",
+            "推荐排序不支持 cursor 分页，请使用 sort=time 或 page 分页",
+        ));
+    }
 
     let total: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM comments WHERE track_id = ? AND parent_id IS NULL",
@@ -59,16 +71,40 @@ async fn list_comments(
     .fetch_one(&state.db)
     .await?;
 
-    let roots = if query.sort.as_deref() == Some("time") {
-        fetch_comments(
-            &state,
-            &format!(
-                "{COMMENT_SELECT} WHERE c.track_id = ? AND c.parent_id IS NULL
-                 ORDER BY c.created_at DESC, c.id DESC LIMIT ? OFFSET ?"
-            ),
-            &[track_id, pagination.page_size, pagination.offset()],
-        )
-        .await?
+    let mut next_cursor: Option<String> = None;
+    let roots = if time_sort {
+        let mut params = vec![Param::Int(track_id)];
+        let mut sql = format!(
+            "{COMMENT_SELECT} WHERE c.track_id = ? AND c.parent_id IS NULL"
+        );
+        if let Some(cursor) = cursor.as_ref() {
+            cursor.validate_kind("text")?;
+            let condition = cursor::keyset_condition(
+                "c.created_at",
+                "c.id",
+                Direction::Desc,
+                cursor,
+                &mut params,
+            )?;
+            sql.push_str(" AND ");
+            sql.push_str(&condition);
+            sql.push_str(" ORDER BY c.created_at DESC, c.id DESC LIMIT ?");
+            params.push(Param::Int(pagination.page_size + 1));
+        } else {
+            sql.push_str(" ORDER BY c.created_at DESC, c.id DESC LIMIT ? OFFSET ?");
+            params.push(Param::Int(pagination.page_size + 1));
+            params.push(Param::Int(pagination.offset()));
+        }
+        let mut rows = bind_all(sqlx::query_as::<_, CommentRow>(&sql), &params)
+            .fetch_all(&state.db)
+            .await?;
+        if rows.len() as i64 > pagination.page_size {
+            rows.truncate(pagination.page_size.max(0) as usize);
+            next_cursor = rows.last().map(|last| {
+                Cursor::new(last.id, CursorKey::Text(last.created_at.clone())).encode()
+            });
+        }
+        rows
     } else {
         let mut ids: Vec<i64> = sqlx::query_scalar(
             "SELECT id FROM comments WHERE track_id = ? AND parent_id IS NULL",
@@ -136,7 +172,9 @@ async fn list_comments(
         })
         .collect();
 
-    Ok(ok(Page::new(items, total, pagination.page, pagination.page_size)))
+    Ok(ok(
+        Page::new(items, total, pagination.page, pagination.page_size).with_cursor(next_cursor),
+    ))
 }
 
 async fn create_comment(

@@ -34,7 +34,8 @@ pub async fn artists_brief(
     Ok(map)
 }
 
-/// 标签是 `(owner_id, name)` 同构的关联表，专辑与歌曲共用这一份读取。
+/// 读取标签关联表：`table` 为 `album_tags` / `track_tags`，`owner_column` 为对应的
+/// `album_id` / `track_id`（与外键关联的专辑/歌曲 ID，不是用户 owner）。
 async fn tag_map(
     db: &SqlitePool,
     table: &str,
@@ -183,6 +184,7 @@ async fn build_tracks(
                 audio_url: row.audio_url.clone(),
                 file_size: row.file_size,
                 file_md5: row.file_md5.clone(),
+                file_sha256: row.file_sha256.clone(),
                 duration_sec: row.duration_sec,
                 has_lyrics: row
                     .lyrics

@@ -139,7 +139,7 @@ pub struct RegisterRequest {
 }
 
 impl RegisterRequest {
-    pub fn validate(&self) -> Result<(), AppError> {
+    pub fn validate(&self, password_min_length: usize) -> Result<(), AppError> {
         let name = self.username.trim();
         ensure_length("body.username", name, 3, 32)?;
         if !name
@@ -148,7 +148,7 @@ impl RegisterRequest {
         {
             return Err(AppError::validation("body.username", "只能包含字母、数字与 _ . -"));
         }
-        ensure_length("body.password", &self.password, 8, 128)?;
+        ensure_length("body.password", &self.password, password_min_length, 128)?;
         if let Some(nickname) = &self.nickname {
             if char_len(nickname) > 32 {
                 return Err(AppError::validation("body.nickname", "长度不能超过 32 个字符"));
@@ -182,8 +182,8 @@ pub struct PasswordChangeRequest {
 }
 
 impl PasswordChangeRequest {
-    pub fn validate(&self) -> Result<(), AppError> {
-        ensure_length("body.new_password", &self.new_password, 8, 128)
+    pub fn validate(&self, password_min_length: usize) -> Result<(), AppError> {
+        ensure_length("body.new_password", &self.new_password, password_min_length, 128)
     }
 }
 

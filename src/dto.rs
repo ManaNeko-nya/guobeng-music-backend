@@ -1,4 +1,4 @@
-//! 对外序列化结构：字段名与顺序按 docs/API.md 固定，客户端直接依赖。
+//! 对外序列化结构：字段名与顺序按 docs/api/ 的接口契约固定，客户端直接依赖。
 
 use serde::Serialize;
 
@@ -11,12 +11,19 @@ pub struct Page<T> {
     pub page: i64,
     pub page_size: i64,
     pub total_pages: i64,
+    /// keyset 分页游标：非空表示可把该值传给下一次请求的 `cursor` 参数取下一页。
+    pub next_cursor: Option<String>,
 }
 
 impl<T> Page<T> {
     pub fn new(items: Vec<T>, total: i64, page: i64, page_size: i64) -> Self {
         let total_pages = if page_size > 0 { (total + page_size - 1) / page_size } else { 0 };
-        Self { items, total, page, page_size, total_pages }
+        Self { items, total, page, page_size, total_pages, next_cursor: None }
+    }
+
+    pub fn with_cursor(mut self, cursor: Option<String>) -> Self {
+        self.next_cursor = cursor;
+        self
     }
 }
 
@@ -145,7 +152,9 @@ pub struct TrackOut {
     pub order_index: i64,
     pub audio_url: Option<String>,
     pub file_size: Option<i64>,
+    /// 已弃用（将在 v2 移除），请改用 `file_sha256`。
     pub file_md5: Option<String>,
+    pub file_sha256: Option<String>,
     pub duration_sec: Option<f64>,
     pub has_lyrics: bool,
     pub comment_count: i64,
@@ -259,7 +268,9 @@ pub struct UploadOut {
     pub size: u64,
     pub content_type: Option<String>,
     pub kind: String,
+    /// 已弃用（将在 v2 移除），请改用 `sha256`。
     pub md5: String,
+    pub sha256: String,
 }
 
 #[derive(Debug, Serialize)]

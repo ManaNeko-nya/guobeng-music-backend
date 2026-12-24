@@ -9,11 +9,12 @@ use axum::{
 };
 use serde::Deserialize;
 
+use crate::cursor::{self, Cursor, CursorKey, Direction};
 use crate::dto::{lyrics_out, LyricsOut, Page, TrackOut, TrackWithAlbum};
 use crate::error::{ok, ApiResult, AppError};
 use crate::extract::{
-    field_text_limited, ApiJson, ApiMultipart, ApiPath, ApiQuery, CurrentUser, OptionalUser,
-    Pagination,
+    field_text_limited, ApiJson, ApiMultipart, ApiPath, ApiQuery, ClientInfo, CurrentUser,
+    OptionalUser, Pagination,
 };
 use crate::hydrate;
 use crate::lyrics::normalize_lrc;
@@ -126,6 +127,7 @@ async fn add_track(
             audio_url,
             file_size: None,
             file_md5: None,
+            file_sha256: None,
             duration_sec: payload.duration_sec,
             order_index: payload.order_index,
             artist_ids: payload.artist_ids.clone(),
@@ -177,10 +179,14 @@ async fn upload_track(
     State(state): State<AppState>,
     ApiPath(album_id): ApiPath<i64>,
     CurrentUser(user): CurrentUser,
+    client: ClientInfo,
     ApiMultipart(mut multipart): ApiMultipart,
 ) -> ApiResult<crate::error::ApiOk<TrackOut>> {
     require_admin(&user)?;
     let album = visible_album(&state.db, album_id, Some(&user)).await?;
+    state.check_upload_throttle(&client.ip).await?;
+    let room = state.upload_room().await?;
+    let _upload_slot = state.acquire_upload_slot()?;
 
     let mut saved: Option<SavedUpload> = None;
     let mut title: Option<String> = None;
@@ -199,7 +205,7 @@ async fn upload_track(
             match name.as_str() {
                 "file" => {
                     if saved.is_none() {
-                        saved = Some(save_field(&mut field, "audio", &state.settings).await?);
+                        saved = Some(save_field(&mut field, "audio", &state.settings, room).await?);
                     }
                 }
                 "title" => {
@@ -251,13 +257,15 @@ async fn upload_track(
         return Err(AppError::bad_request("必须指定至少一位参与艺人"));
     }
 
-    // 只在可见范围内查重，避免泄露他人私有专辑里的曲目信息
+    // 只在可见范围内查重，避免泄露他人私有专辑里的曲目信息。
+    // 同时比对 SHA-256 与旧 MD5，兼容尚未回填的历史数据。
     let clause = visible_track_clause("t", Some(&user));
     let existing = sqlx::query_as::<_, (i64, String)>(&format!(
-        "SELECT t.id, t.title FROM tracks t WHERE t.file_md5 = ? AND {} LIMIT 1",
+        "SELECT t.id, t.title FROM tracks t WHERE (t.file_md5 = ? OR t.file_sha256 = ?) AND {} LIMIT 1",
         clause.sql
     ))
     .bind(&upload.md5)
+    .bind(&upload.sha256)
     .bind(clause.binds[0])
     .fetch_optional(&state.db)
     .await?;
@@ -285,6 +293,7 @@ async fn upload_track(
             audio_url: Some(upload.url.clone()),
             file_size: Some(upload.size as i64),
             file_md5: Some(upload.md5.clone()),
+            file_sha256: Some(upload.sha256.clone()),
             duration_sec: duration,
             order_index,
             artist_ids,
@@ -308,6 +317,7 @@ async fn upload_track(
         return Err(AppError::from(err));
     }
     tx.commit().await?;
+    state.metrics.record_upload(upload.size);
 
     tracing::info!(
         "上传音频成功 track={} album={} size={}",
@@ -323,6 +333,7 @@ async fn parse_audio_form(
     state: &AppState,
     user: &UserRow,
     mut multipart: axum::extract::Multipart,
+    remaining_quota: Option<u64>,
 ) -> ApiResult<(SavedUpload, Option<String>)> {
     let mut saved: Option<SavedUpload> = None;
     let mut duration_raw: Option<String> = None;
@@ -339,7 +350,7 @@ async fn parse_audio_form(
             let name = field.name().unwrap_or_default().to_string();
             match name.as_str() {
                 "file" if saved.is_none() => {
-                    saved = Some(save_field(&mut field, "audio", &state.settings).await?);
+                    saved = Some(save_field(&mut field, "audio", &state.settings, remaining_quota).await?);
                 }
                 "duration_sec" => {
                     duration_raw = Some(field_text_limited(&mut field, "duration_sec").await?);
@@ -371,10 +382,12 @@ async fn apply_audio_replacement(
     // 只在可见范围内查重，本曲自身不算冲突（允许重传同一文件）。
     let clause = visible_track_clause("t", Some(user));
     let existing = sqlx::query_as::<_, (i64, String)>(&format!(
-        "SELECT t.id, t.title FROM tracks t WHERE t.file_md5 = ? AND t.id <> ? AND {} LIMIT 1",
+        "SELECT t.id, t.title FROM tracks t
+         WHERE (t.file_md5 = ? OR t.file_sha256 = ?) AND t.id <> ? AND {} LIMIT 1",
         clause.sql
     ))
     .bind(&upload.md5)
+    .bind(&upload.sha256)
     .bind(track.id)
     .bind(clause.binds[0])
     .fetch_optional(&state.db)
@@ -388,11 +401,12 @@ async fn apply_audio_replacement(
     let old_url = track.audio_url.clone();
     let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     let write = sqlx::query(
-        "UPDATE tracks SET audio_url = ?, file_size = ?, file_md5 = ?, duration_sec = ?, updated_at = ? WHERE id = ?",
+        "UPDATE tracks SET audio_url = ?, file_size = ?, file_md5 = ?, file_sha256 = ?, duration_sec = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&upload.url)
     .bind(upload.size as i64)
     .bind(&upload.md5)
+    .bind(&upload.sha256)
     .bind(duration)
     .bind(now_text())
     .bind(track.id)
@@ -426,12 +440,16 @@ async fn replace_track_audio(
     State(state): State<AppState>,
     ApiPath(track_id): ApiPath<i64>,
     CurrentUser(user): CurrentUser,
+    client: ClientInfo,
     ApiMultipart(multipart): ApiMultipart,
 ) -> ApiResult<crate::error::ApiOk<TrackWithAlbum>> {
     require_admin(&user)?;
     let (track, _) = visible_track(&state.db, track_id, Some(&user)).await?;
+    state.check_upload_throttle(&client.ip).await?;
+    let room = state.upload_room().await?;
+    let _upload_slot = state.acquire_upload_slot()?;
 
-    let (upload, duration_raw) = parse_audio_form(&state, &user, multipart).await?;
+    let (upload, duration_raw) = parse_audio_form(&state, &user, multipart, room).await?;
     let outcome = match parse_form_duration(duration_raw.as_deref().unwrap_or_default()) {
         Ok(duration) => apply_audio_replacement(&state, &user, &track, &upload, duration).await,
         Err(err) => Err(err),
@@ -440,6 +458,7 @@ async fn replace_track_audio(
         delete_media_file(&state.settings, &state.db, Some(&upload.url), &user, true).await;
         return Err(err);
     }
+    state.metrics.record_upload(upload.size);
 
     tracing::info!(
         "更换音源成功 track={} size={} by={}",
@@ -483,10 +502,15 @@ pub(crate) struct TrackListQuery {
     pub album_id: Option<i64>,
     #[serde(default)]
     pub artist_id: Option<i64>,
+    /// 已弃用，请改用 `sha256`；v2 将移除。
     #[serde(default)]
     pub md5: Option<String>,
     #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
     pub sort: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 /// fuzzy 候选行：只取排序需要的文本，正文由 hydrate 按页补齐。
@@ -548,9 +572,18 @@ async fn query_tracks_relaxed(
         sql.push_str(" AND t2.file_md5 = ?");
         params.push(Param::Text(fingerprint));
     }
+    let sha256 = query
+        .sha256
+        .as_deref()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !sha256.is_empty() {
+        sql.push_str(" AND t2.file_sha256 = ?");
+        params.push(Param::Text(sha256));
+    }
     sql.push_str(&format!(
         " ORDER BY t2.id DESC LIMIT {}",
-        crate::search::MAX_CANDIDATES
+        state.settings.search_max_candidates
     ));
 
     let rows = match tokio::time::timeout(
@@ -606,8 +639,15 @@ pub(crate) async fn query_tracks(
     let mode = crate::search::parse_match(query.match_mode.as_deref())?;
     let keyword = query.q.trim().to_string();
 
+    let cursor = cursor::parse_cursor(query.cursor.as_deref())?;
     let apply_keyword = !keyword.is_empty();
     if apply_keyword && mode == crate::search::MatchMode::Fuzzy {
+        if cursor.is_some() {
+            return Err(AppError::validation(
+                "query.cursor",
+                "fuzzy 搜索不支持 cursor 分页，请使用 page 分页",
+            ));
+        }
         // 空结果就是空结果，不再退回默认列表。
         return query_tracks_relaxed(state, pagination, user, &query, field, &keyword).await;
     }
@@ -640,6 +680,15 @@ pub(crate) async fn query_tracks(
         sql.push_str(" AND t.file_md5 = ?");
         params.push(Param::Text(fingerprint));
     }
+    let sha256 = query
+        .sha256
+        .as_deref()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !sha256.is_empty() {
+        sql.push_str(" AND t.file_sha256 = ?");
+        params.push(Param::Text(sha256));
+    }
 
     let count_sql =
         format!("SELECT COUNT(*) FROM tracks t JOIN albums al ON al.id = t.album_id {sql}");
@@ -647,24 +696,68 @@ pub(crate) async fn query_tracks(
         .fetch_one(&state.db)
         .await?;
 
-    let order = match query.sort.as_deref() {
-        Some("title") => "t.title ASC, t.id ASC",
-        Some("release") => "al.release_date DESC, t.id DESC",
-        _ => "t.created_at DESC, t.id DESC",
+    let sort_mode = query.sort.as_deref();
+    let (order, key_expr, direction) = match sort_mode {
+        Some("title") => ("t.title ASC, t.id ASC", "t.title", Direction::Asc),
+        Some("release") => (
+            "COALESCE(al.release_date, '') DESC, t.id DESC",
+            "COALESCE(al.release_date, '')",
+            Direction::Desc,
+        ),
+        _ => ("t.created_at DESC, t.id DESC", "t.created_at", Direction::Desc),
     };
-    let page_sql =
-        format!("{TRACK_SELECT} JOIN albums al ON al.id = t.album_id {sql} ORDER BY {order} LIMIT ? OFFSET ?");
+    let mut page_sql = format!("{TRACK_SELECT} JOIN albums al ON al.id = t.album_id {sql}");
     let mut page_params = params;
-    page_params.push(Param::Int(pagination.page_size));
-    page_params.push(Param::Int(pagination.offset()));
-    let rows = bind_all(sqlx::query_as::<_, TrackRow>(&page_sql), &page_params)
+    let mut has_more = false;
+    if let Some(cursor) = cursor.as_ref() {
+        cursor.validate_kind("text")?;
+        let condition = cursor::keyset_condition(key_expr, "t.id", direction, cursor, &mut page_params)?;
+        page_sql.push_str(" AND ");
+        page_sql.push_str(&condition);
+        page_sql.push_str(&format!(" ORDER BY {order} LIMIT ?"));
+        page_params.push(Param::Int(pagination.page_size + 1));
+    } else {
+        page_sql.push_str(&format!(" ORDER BY {order} LIMIT ? OFFSET ?"));
+        page_params.push(Param::Int(pagination.page_size + 1));
+        page_params.push(Param::Int(pagination.offset()));
+    }
+    let mut rows = bind_all(sqlx::query_as::<_, TrackRow>(&page_sql), &page_params)
         .fetch_all(&state.db)
         .await?;
+    if rows.len() as i64 > pagination.page_size {
+        rows.truncate(pagination.page_size.max(0) as usize);
+        has_more = true;
+    }
+
+    let next_cursor = if has_more {
+        match rows.last() {
+            Some(last) => {
+                let key = match sort_mode {
+                    Some("title") => CursorKey::Text(last.title.clone()),
+                    Some("release") => {
+                        let release: Option<String> = sqlx::query_scalar(
+                            "SELECT COALESCE(al.release_date, '') FROM tracks t
+                             JOIN albums al ON al.id = t.album_id WHERE t.id = ?",
+                        )
+                        .bind(last.id)
+                        .fetch_optional(&state.db)
+                        .await?;
+                        CursorKey::Text(release.unwrap_or_default())
+                    }
+                    _ => CursorKey::Text(last.created_at.clone()),
+                };
+                Some(Cursor::new(last.id, key).encode())
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
 
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
     let mut map = hydrate::tracks_with_album(&state.db, &ids).await?;
     let items = ids.iter().filter_map(|id| map.remove(id)).collect();
-    Ok(Page::new(items, total, pagination.page, pagination.page_size))
+    Ok(Page::new(items, total, pagination.page, pagination.page_size).with_cursor(next_cursor))
 }
 
 async fn list_tracks_all(

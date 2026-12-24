@@ -43,6 +43,21 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "image=$image" >> "$GITHUB_OUTPUT"
 
+  test:
+    name: cargo-test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 准备 Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -vV
+
+      - name: 运行单元与集成测试
+        run: cargo test --locked
+
   linux:
     name: linux-${{ matrix.arch }}
     needs: prepare
@@ -184,10 +199,78 @@ jobs:
           path: dist/guobeng-music-server-windows-x86_64.exe
           if-no-files-found: error
 
+  macos:
+    name: macos-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            runner: macos-14
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            runner: macos-13
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 准备 Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+          rustc -vV
+
+      - name: 编译
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          BIN="target/${{ matrix.target }}/release/guobeng-music-server"
+          file "$BIN"
+          mkdir -p dist
+          cp "$BIN" "dist/guobeng-music-server-macos-${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: guobeng-music-server-macos-${{ matrix.arch }}
+          path: dist/guobeng-music-server-macos-${{ matrix.arch }}
+          if-no-files-found: error
+
+  android:
+    name: termux-aarch64
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 准备 Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -vV
+
+      - name: 安装 cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: 交叉编译（aarch64-linux-android）
+        run: |
+          cross build --release --locked --target aarch64-linux-android
+          BIN="target/aarch64-linux-android/release/guobeng-music-server"
+          file "$BIN"
+          mkdir -p dist
+          cp "$BIN" dist/guobeng-music-server-termux-aarch64
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: guobeng-music-server-termux-aarch64
+          path: dist/guobeng-music-server-termux-aarch64
+          if-no-files-found: error
+
   release:
     name: release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [prepare, linux, windows]
+    needs: [prepare, test, linux, windows, macos, android]
     runs-on: ubuntu-22.04
     steps:
       - name: 下载全部构建产物
@@ -197,13 +280,18 @@ jobs:
           pattern: guobeng-music-server-*
           merge-multiple: true
 
-      - name: 校验产物
+      - name: 校验产物并生成校验和
         run: |
           ls -lh dist
           test -f dist/guobeng-music-server-linux-x86_64
           test -f dist/guobeng-music-server-linux-arm64
           test -f dist/guobeng-music-server-windows-x86_64.exe
+          test -f dist/guobeng-music-server-macos-aarch64
+          test -f dist/guobeng-music-server-macos-x86_64
+          test -f dist/guobeng-music-server-termux-aarch64
           test -n "$(find dist -name 'guobeng-music-server-docker-linux-amd64-*.tar.gz' -print -quit)"
+          find dist -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -print0 | sort -z | xargs -0 sha256sum > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
 
       - name: 创建 Release
         uses: softprops/action-gh-release@v2
@@ -223,4 +311,5 @@ jobs:
             `guobeng-music-server-docker-linux-amd64-v${{ needs.prepare.outputs.version }}.tar.gz`
             是 `docker save` 归档，可用 `docker load -i` 导入；摘要见同名 `-digest.txt`。
 
-            附件同时包含 Windows x64、Linux x64、Linux arm64 三个可执行文件。
+            附件同时包含 Windows x64、Linux x64、Linux arm64、macOS arm64 / x64、
+            Termux aarch64 可执行文件与 `SHA256SUMS.txt` 校验和。

@@ -31,7 +31,10 @@ pub struct SavedUpload {
     pub size: u64,
     pub content_type: Option<String>,
     pub kind: String,
+    /// 兼容旧客户端的 MD5（已弃用，将在 v2 移除）。
     pub md5: String,
+    /// 新的内容哈希，查重与筛选优先使用。
+    pub sha256: String,
 }
 
 fn kind_dir(kind: &str) -> Option<&'static str> {
@@ -96,11 +99,13 @@ fn signature_ok(suffix: &str, head: &[u8]) -> bool {
     }
 }
 
-/// 流式保存上传文件：边写边限长、边算 MD5，失败时清理半成品。
+/// 流式保存上传文件：边写边限长、边算 MD5 与 SHA-256，失败时清理半成品。
+/// `remaining_quota` 为媒体目录剩余配额（字节），超过时返回 507。
 pub async fn save_field(
     field: &mut Field<'_>,
     kind: &str,
     settings: &Settings,
+    remaining_quota: Option<u64>,
 ) -> ApiResult<SavedUpload> {
     let dir = kind_dir(kind)
         .ok_or_else(|| AppError::bad_request(format!("不支持的上传类型：{kind}")))?;
@@ -125,10 +130,13 @@ pub async fn save_field(
     tokio::fs::create_dir_all(&directory).await?;
     let filename = format!("{}.{suffix}", Uuid::new_v4().simple());
     let dest = directory.join(&filename);
-    let limit = max_size(kind);
+    let size_limit = max_size(kind);
+    let quota_limited = matches!(remaining_quota, Some(rest) if rest < size_limit);
+    let limit = remaining_quota.map(|rest| rest.min(size_limit)).unwrap_or(size_limit);
 
     let mut file = tokio::fs::File::create(&dest).await?;
-    let mut hasher = Md5::new();
+    let mut md5_hasher = Md5::new();
+    let mut sha256_hasher = Sha256::new();
     let mut size: u64 = 0;
 
     loop {
@@ -138,12 +146,20 @@ pub async fn save_field(
                 if size > limit {
                     drop(file);
                     let _ = tokio::fs::remove_file(&dest).await;
+                    if quota_limited {
+                        return Err(AppError::new(
+                            axum::http::StatusCode::INSUFFICIENT_STORAGE,
+                            "文件超过剩余媒体存储配额",
+                        )
+                        .with_error_code("storage_quota_exceeded"));
+                    }
                     return Err(AppError::bad_request(format!(
                         "文件超过大小限制（最大 {} MB）",
-                        limit / (1024 * 1024)
+                        size_limit / (1024 * 1024)
                     )));
                 }
-                hasher.update(&chunk);
+                md5_hasher.update(&chunk);
+                sha256_hasher.update(&chunk);
                 if let Err(err) = file.write_all(&chunk).await {
                     drop(file);
                     let _ = tokio::fs::remove_file(&dest).await;
@@ -182,8 +198,15 @@ pub async fn save_field(
         return Err(AppError::bad_request(format!("{label}内容与扩展名不符")));
     }
 
-    let md5 = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
-    tracing::info!("保存上传文件 kind={kind} name={filename} size={size} md5={md5}");
+    let md5 = md5_hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    let sha256 = sha256_hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    tracing::info!(
+        "保存上传文件 kind={kind} name={filename} size={size} md5={md5} sha256={sha256}"
+    );
     Ok(SavedUpload {
         url: format!("/media/{dir}/{filename}"),
         filename,
@@ -192,7 +215,100 @@ pub async fn save_field(
         content_type,
         kind: kind.to_string(),
         md5,
+        sha256,
     })
+}
+
+/// 流式计算文件的 MD5 与 SHA-256（供历史音频补算哈希使用）。
+pub async fn hash_file_md5_sha256(path: &Path) -> std::io::Result<(u64, String, String)> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut md5_hasher = Md5::new();
+    let mut sha256_hasher = Sha256::new();
+    let mut size: u64 = 0;
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        size += read as u64;
+        md5_hasher.update(&buffer[..read]);
+        sha256_hasher.update(&buffer[..read]);
+    }
+    let md5 = md5_hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    let sha256 = sha256_hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok((size, md5, sha256))
+}
+
+#[derive(Debug, Default)]
+pub struct HashBackfillSummary {
+    pub scanned: i64,
+    pub updated: i64,
+    pub skipped_external: i64,
+    pub skipped_missing: i64,
+    pub failed: i64,
+}
+
+/// 扫描缺少 `file_md5` 或 `file_sha256` 的本地音频，补算两个哈希并写回。
+pub async fn backfill_track_hashes(
+    pool: &SqlitePool,
+    settings: &Settings,
+) -> Result<HashBackfillSummary, String> {
+    let rows: Vec<(i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, audio_url, file_md5, file_sha256 FROM tracks
+         WHERE file_md5 IS NULL OR file_sha256 IS NULL ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|err| format!("读取待补算歌曲失败：{err}"))?;
+
+    let mut summary = HashBackfillSummary::default();
+    for (id, audio_url, _old_md5, _old_sha) in rows {
+        summary.scanned += 1;
+        let Some(url) = audio_url.as_deref() else {
+            summary.skipped_external += 1;
+            continue;
+        };
+        if url.starts_with("http://") || url.starts_with("https://") {
+            summary.skipped_external += 1;
+            continue;
+        }
+        let Some(path) = resolve_media_path(settings, url) else {
+            summary.skipped_external += 1;
+            continue;
+        };
+        match hash_file_md5_sha256(&path).await {
+            Ok((_size, md5, sha256)) => {
+                let result = sqlx::query(
+                    "UPDATE tracks SET file_md5 = ?, file_sha256 = ? WHERE id = ?",
+                )
+                .bind(&md5)
+                .bind(&sha256)
+                .bind(id)
+                .execute(pool)
+                .await;
+                match result {
+                    Ok(_) => summary.updated += 1,
+                    Err(err) => {
+                        summary.failed += 1;
+                        tracing::warn!("写回哈希失败 track={id}：{err}");
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                summary.skipped_missing += 1;
+            }
+            Err(err) => {
+                summary.failed += 1;
+                tracing::warn!("计算音频哈希失败 track={id} path={}：{err}", path.display());
+            }
+        }
+    }
+    Ok(summary)
 }
 
 /// 把相对路径安全拼到 base 下：拒绝空段、`.`、`..`、反斜杠与盘符。

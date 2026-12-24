@@ -15,7 +15,10 @@ use serde_json::{Map, Value};
 
 pub const APP_NAME: &str = "Guobeng Music Server";
 pub const API_PREFIX: &str = "/api/v1";
-pub const API_VERSION: &str = "2.14.0";
+pub const API_VERSION: &str = "2.15.0";
+/// 当前 URL 主版本号，写入所有响应的 `X-API-Version` 头。
+pub const API_VERSION_TAG: &str = "v1";
+pub const SUPPORTED_API_VERSIONS: &[&str] = &[API_VERSION_TAG];
 
 pub const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 pub const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus"];
@@ -26,6 +29,21 @@ pub const MAX_AUDIO_SIZE: u64 = 1024 * 1024 * 1024;
 const DEFAULT_PORT: u16 = 8000;
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_HOST_IPV6: &str = "::1";
+const DEFAULT_PASSWORD_MIN_LENGTH: usize = 12;
+const MIN_PASSWORD_MIN_LENGTH: usize = 8;
+const MAX_PASSWORD_MIN_LENGTH: usize = 128;
+const DEFAULT_LOG_FORMAT: &str = "text";
+const DEFAULT_SEARCH_MAX_CANDIDATES: i64 = 5000;
+const MIN_SEARCH_MAX_CANDIDATES: i64 = 100;
+const MAX_SEARCH_MAX_CANDIDATES: i64 = 100_000;
+const DEFAULT_UPLOAD_RATE_LIMIT: usize = 10;
+const MAX_UPLOAD_RATE_LIMIT: usize = 600;
+const DEFAULT_MEDIA_QUOTA_MB: u64 = 0;
+const DEFAULT_DISK_MIN_FREE_MB: u64 = 256;
+const MAX_STORAGE_MB: u64 = 10_485_760;
+const DEFAULT_METRICS_INTERVAL_SECONDS: u64 = 60;
+const MIN_METRICS_INTERVAL_SECONDS: u64 = 5;
+const MAX_METRICS_INTERVAL_SECONDS: u64 = 3600;
 
 #[derive(Debug, Default)]
 pub struct Overrides {
@@ -35,7 +53,6 @@ pub struct Overrides {
     pub host_ipv6: Option<String>,
     pub port: Option<u16>,
     pub debug: bool,
-    pub enable_docs: bool,
 }
 
 #[derive(Debug)]
@@ -50,14 +67,27 @@ pub struct Settings {
     pub media_dir: PathBuf,
     pub database_path: PathBuf,
     pub secret_key: String,
+    /// 密钥轮换过渡期仍可验签的旧密钥列表（不用于签发新令牌）。
+    pub previous_secret_keys: Vec<String>,
     pub access_token_ttl: i64,
     pub refresh_token_ttl: i64,
-    pub enable_docs: bool,
     pub cors_origins: Vec<String>,
     pub login_max_attempts: usize,
     pub login_window_seconds: i64,
     pub lock_seconds: i64,
     pub password_min_length: usize,
+    /// 日志格式：`text`（默认）或 `json`；始终只写 `data/server.log`，不提供 HTTP 访问。
+    pub log_format: String,
+    /// 模糊搜索单次参与内存排序的候选上限。
+    pub search_max_candidates: i64,
+    /// 单 IP 每分钟最多上传次数；0 表示关闭限流。
+    pub upload_rate_limit_per_minute: usize,
+    /// 媒体目录总容量配额（MB）；0 表示不限制。
+    pub media_quota_mb: u64,
+    /// 上传前要求磁盘保留的最小可用空间（MB）；0 表示不检查。
+    pub disk_min_free_mb: u64,
+    /// metrics.json 写出间隔（秒）；0 表示关闭。
+    pub metrics_interval_seconds: u64,
 }
 
 impl Settings {
@@ -86,6 +116,7 @@ impl Settings {
         let port = resolve_port(overrides.port, &config);
 
         let secret_key = load_or_create_secret(&data_dir)?;
+        let previous_secret_keys = load_previous_secrets(&data_dir, &secret_key);
 
         let host = overrides
             .host
@@ -103,12 +134,59 @@ impl Settings {
             .to_string();
         validate_bind_addresses(&host, &host_ipv6)?;
 
-        let debug = overrides.debug || env_flag("MUSIC_SERVER_DEBUG");
-        let enable_docs = if overrides.enable_docs {
-            env_flag_default("MUSIC_SERVER_ENABLE_DOCS", true)
-        } else {
-            false
+        let password_min_length = resolve_password_min_length(&config);
+        let log_format = resolve_log_format(&config);
+        let search_max_candidates = resolve_i64_setting(
+            &config,
+            "MUSIC_SERVER_SEARCH_MAX_CANDIDATES",
+            "search_max_candidates",
+            DEFAULT_SEARCH_MAX_CANDIDATES,
+            MIN_SEARCH_MAX_CANDIDATES,
+            MAX_SEARCH_MAX_CANDIDATES,
+        );
+        let upload_rate_limit_per_minute = resolve_u64_setting(
+            &config,
+            "MUSIC_SERVER_UPLOAD_RATE_LIMIT",
+            "upload_rate_limit_per_minute",
+            DEFAULT_UPLOAD_RATE_LIMIT as u64,
+            0,
+            MAX_UPLOAD_RATE_LIMIT as u64,
+        ) as usize;
+        let media_quota_mb = resolve_u64_setting(
+            &config,
+            "MUSIC_SERVER_MEDIA_QUOTA_MB",
+            "media_quota_mb",
+            DEFAULT_MEDIA_QUOTA_MB,
+            0,
+            MAX_STORAGE_MB,
+        );
+        let disk_min_free_mb = resolve_u64_setting(
+            &config,
+            "MUSIC_SERVER_DISK_MIN_FREE_MB",
+            "disk_min_free_mb",
+            DEFAULT_DISK_MIN_FREE_MB,
+            0,
+            MAX_STORAGE_MB,
+        );
+        let metrics_interval_seconds = {
+            let value = resolve_u64_setting(
+                &config,
+                "MUSIC_SERVER_METRICS_INTERVAL_SECONDS",
+                "metrics_interval_seconds",
+                DEFAULT_METRICS_INTERVAL_SECONDS,
+                0,
+                MAX_METRICS_INTERVAL_SECONDS,
+            );
+            if value > 0 && value < MIN_METRICS_INTERVAL_SECONDS {
+                tracing::error!(
+                    "metrics_interval_seconds 必须为 0（关闭）或 {MIN_METRICS_INTERVAL_SECONDS}-{MAX_METRICS_INTERVAL_SECONDS} 秒，已使用默认值 {DEFAULT_METRICS_INTERVAL_SECONDS}"
+                );
+                DEFAULT_METRICS_INTERVAL_SECONDS
+            } else {
+                value
+            }
         };
+        let debug = overrides.debug || env_flag("MUSIC_SERVER_DEBUG");
         let cors_origins = env_string("MUSIC_SERVER_CORS_ORIGINS")
             .map(|raw| {
                 raw.split(',')
@@ -129,14 +207,20 @@ impl Settings {
             media_dir,
             data_dir,
             secret_key,
+            previous_secret_keys,
             access_token_ttl: 30 * 60,
             refresh_token_ttl: 7 * 24 * 3600,
-            enable_docs,
             cors_origins,
             login_max_attempts: 8,
             login_window_seconds: 300,
             lock_seconds: 300,
-            password_min_length: 8,
+            password_min_length,
+            log_format,
+            search_max_candidates,
+            upload_rate_limit_per_minute,
+            media_quota_mb,
+            disk_min_free_mb,
+            metrics_interval_seconds,
         })
     }
 
@@ -246,6 +330,162 @@ fn port_from_value(value: &Value, key: &str) -> Option<u16> {
     }
 }
 
+fn parse_password_min_length(raw: &str, key: &str) -> usize {
+    match raw.trim().parse::<i64>() {
+        Ok(value) if (MIN_PASSWORD_MIN_LENGTH as i64..=MAX_PASSWORD_MIN_LENGTH as i64).contains(&value) => {
+            value as usize
+        }
+        _ => {
+            tracing::error!(
+                "配置项 {key} 必须是 {MIN_PASSWORD_MIN_LENGTH}-{MAX_PASSWORD_MIN_LENGTH} 的整数，已使用默认值 {DEFAULT_PASSWORD_MIN_LENGTH}"
+            );
+            DEFAULT_PASSWORD_MIN_LENGTH
+        }
+    }
+}
+
+/// 密码最小长度：环境变量 MUSIC_SERVER_PASSWORD_MIN_LENGTH > config.json 的 password_min_length > 默认 12。
+fn resolve_password_min_length(config: &Map<String, Value>) -> usize {
+    if let Some(raw) = env_string("MUSIC_SERVER_PASSWORD_MIN_LENGTH") {
+        return parse_password_min_length(&raw, "MUSIC_SERVER_PASSWORD_MIN_LENGTH");
+    }
+    match config.get("password_min_length") {
+        Some(Value::Number(number)) => match number.as_i64() {
+            Some(value)
+                if (MIN_PASSWORD_MIN_LENGTH as i64..=MAX_PASSWORD_MIN_LENGTH as i64)
+                    .contains(&value) =>
+            {
+                value as usize
+            }
+            _ => {
+                tracing::error!(
+                    "配置项 password_min_length 必须是 {MIN_PASSWORD_MIN_LENGTH}-{MAX_PASSWORD_MIN_LENGTH} 的整数，已使用默认值 {DEFAULT_PASSWORD_MIN_LENGTH}"
+                );
+                DEFAULT_PASSWORD_MIN_LENGTH
+            }
+        },
+        Some(Value::String(text)) => parse_password_min_length(text, "password_min_length"),
+        Some(Value::Null) | None => DEFAULT_PASSWORD_MIN_LENGTH,
+        Some(other) => {
+            tracing::error!(
+                "配置项 password_min_length 必须是 {MIN_PASSWORD_MIN_LENGTH}-{MAX_PASSWORD_MIN_LENGTH} 的整数，已忽略：{other}"
+            );
+            DEFAULT_PASSWORD_MIN_LENGTH
+        }
+    }
+}
+
+/// 日志格式：环境变量 `LOG_FORMAT` > `config.json` 的 `log_format` > `text`。
+fn resolve_log_format(config: &Map<String, Value>) -> String {
+    let raw = env_string("LOG_FORMAT")
+        .or_else(|| env_string("MUSIC_SERVER_LOG_FORMAT"))
+        .or_else(|| config_string(config, "log_format"));
+    match raw {
+        None => DEFAULT_LOG_FORMAT.to_string(),
+        Some(value) => match value.to_ascii_lowercase().as_str() {
+            "text" => "text".to_string(),
+            "json" => "json".to_string(),
+            _ => {
+                tracing::error!("配置项 log_format 只支持 text / json，已使用默认值 text：{value}");
+                DEFAULT_LOG_FORMAT.to_string()
+            }
+        },
+    }
+}
+
+/// 通用整数配置：环境变量 > config.json > 默认值，越界或非法时记日志并退回默认值。
+fn resolve_i64_setting(
+    config: &Map<String, Value>,
+    env_name: &str,
+    key: &str,
+    default: i64,
+    min: i64,
+    max: i64,
+) -> i64 {
+    let parse = |raw: &str, source: &str| -> Option<i64> {
+        match raw.trim().parse::<i64>() {
+            Ok(value) if (min..=max).contains(&value) => Some(value),
+            _ => {
+                tracing::error!(
+                    "配置项 {source} 必须是 {min}-{max} 的整数，已使用默认值 {default}"
+                );
+                None
+            }
+        }
+    };
+    if let Some(raw) = env_string(env_name) {
+        if let Some(value) = parse(&raw, env_name) {
+            return value;
+        }
+        return default;
+    }
+    match config.get(key) {
+        Some(Value::Number(number)) => match number.as_i64() {
+            Some(value) if (min..=max).contains(&value) => value,
+            _ => {
+                tracing::error!(
+                    "配置项 {key} 必须是 {min}-{max} 的整数，已使用默认值 {default}"
+                );
+                default
+            }
+        },
+        Some(Value::String(text)) => parse(text, key).unwrap_or(default),
+        Some(Value::Null) | None => default,
+        Some(other) => {
+            tracing::error!(
+                "配置项 {key} 必须是 {min}-{max} 的整数，已忽略：{other}"
+            );
+            default
+        }
+    }
+}
+
+fn resolve_u64_setting(
+    config: &Map<String, Value>,
+    env_name: &str,
+    key: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> u64 {
+    let parse = |raw: &str, source: &str| -> Option<u64> {
+        match raw.trim().parse::<i64>() {
+            Ok(value) if value >= 0 && (min..=max).contains(&(value as u64)) => Some(value as u64),
+            _ => {
+                tracing::error!(
+                    "配置项 {source} 必须是 {min}-{max} 的整数，已使用默认值 {default}"
+                );
+                None
+            }
+        }
+    };
+    if let Some(raw) = env_string(env_name) {
+        if let Some(value) = parse(&raw, env_name) {
+            return value;
+        }
+        return default;
+    }
+    match config.get(key) {
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(value) if (min..=max).contains(&value) => value,
+            _ => {
+                tracing::error!(
+                    "配置项 {key} 必须是 {min}-{max} 的整数，已使用默认值 {default}"
+                );
+                default
+            }
+        },
+        Some(Value::String(text)) => parse(text, key).unwrap_or(default),
+        Some(Value::Null) | None => default,
+        Some(other) => {
+            tracing::error!(
+                "配置项 {key} 必须是 {min}-{max} 的整数，已忽略：{other}"
+            );
+            default
+        }
+    }
+}
+
 /// 配置文件里的字符串项；空白串与非法类型按缺失处理。
 fn config_string(config: &Map<String, Value>, key: &str) -> Option<String> {
     match config.get(key) {
@@ -297,6 +537,39 @@ pub fn ensure_config(base_dir: &Path) {
             map.insert(key.to_string(), Value::Bool(true));
         }
     }
+    if !map.contains_key("password_min_length") {
+        map.insert(
+            "password_min_length".to_string(),
+            Value::from(DEFAULT_PASSWORD_MIN_LENGTH as u64),
+        );
+    }
+    if !map.contains_key("log_format") {
+        map.insert("log_format".to_string(), Value::from(DEFAULT_LOG_FORMAT));
+    }
+    if !map.contains_key("search_max_candidates") {
+        map.insert(
+            "search_max_candidates".to_string(),
+            Value::from(DEFAULT_SEARCH_MAX_CANDIDATES),
+        );
+    }
+    if !map.contains_key("upload_rate_limit_per_minute") {
+        map.insert(
+            "upload_rate_limit_per_minute".to_string(),
+            Value::from(DEFAULT_UPLOAD_RATE_LIMIT as u64),
+        );
+    }
+    if !map.contains_key("media_quota_mb") {
+        map.insert("media_quota_mb".to_string(), Value::from(DEFAULT_MEDIA_QUOTA_MB));
+    }
+    if !map.contains_key("disk_min_free_mb") {
+        map.insert("disk_min_free_mb".to_string(), Value::from(DEFAULT_DISK_MIN_FREE_MB));
+    }
+    if !map.contains_key("metrics_interval_seconds") {
+        map.insert(
+            "metrics_interval_seconds".to_string(),
+            Value::from(DEFAULT_METRICS_INTERVAL_SECONDS),
+        );
+    }
     if !map.contains_key("backend_port") {
         map.insert("backend_port".to_string(), Value::from(DEFAULT_PORT));
     }
@@ -318,6 +591,29 @@ pub fn ensure_config(base_dir: &Path) {
         }
         Err(err) => tracing::error!("配置文件序列化失败：{err}"),
     }
+}
+
+/// 轮换过渡期接受的旧密钥：
+/// - 环境变量 `MUSIC_SERVER_SECRET_KEY_PREVIOUS`（逗号分隔，可放多个）；
+/// - 或 `data/secret.previous.key`（与主密钥文件同样的单行格式，便于直接重命名旧文件）。
+/// 旧密钥只用于验签，不会用于签发新令牌。
+fn load_previous_secrets(data_dir: &Path, primary: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut push = |key: &str| {
+        let key = key.trim();
+        if !key.is_empty() && key != primary && !keys.iter().any(|existing| existing == key) {
+            keys.push(key.to_string());
+        }
+    };
+    if let Some(raw) = env_string("MUSIC_SERVER_SECRET_KEY_PREVIOUS") {
+        for item in raw.split(',') {
+            push(item);
+        }
+    }
+    if let Ok(text) = fs::read_to_string(data_dir.join("secret.previous.key")) {
+        push(&text);
+    }
+    keys
 }
 
 /// 密钥持久化到 data/secret.key；环境变量优先。
