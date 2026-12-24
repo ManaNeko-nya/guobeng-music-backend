@@ -14,6 +14,8 @@
   - `url` 2.5.8 → 2.5.9（修复 RUSTSEC-2026-0592）；
   - 移除 yanked 版本：`serde` / `serde_core` / `serde_derive` 升至 1.0.230、`pin-project-lite` 升至 0.2.19。
 - 适配 sqlx 0.9 的动态 SQL 安全接口：内部拼接的 SQL 统一以 `AssertSqlSafe` 包裹，所有值仍通过绑定参数传递。
+- `deny.toml` 显式忽略 `chrono` 的 unmaintained 公告 RUSTSEC-2026-0543（无修复版本，仅用于受控时间处理，
+  后续评估迁移），使 `cargo deny check` 与 `cargo audit` 均可通过。
 
 ### Changed
 

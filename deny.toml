@@ -3,7 +3,11 @@
 
 [advisories]
 yanked = "warn"
-ignore = []
+ignore = [
+    # chrono 0.4 被标记为 unmaintained（RUSTSEC-2026-0543），目前无修复版本；
+    # 项目仅用其做受控的时间解析/格式化，后续评估迁移到 jiff/time。
+    "RUSTSEC-2026-0543",
+]
 
 [licenses]
 # 允许的许可证表达式（依赖只要满足其中任一即可）
