@@ -20,7 +20,7 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-jsonwebtoken = "9"
+jsonwebtoken = "12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 argon2 = "0.6"
 hmac = "0.12"
