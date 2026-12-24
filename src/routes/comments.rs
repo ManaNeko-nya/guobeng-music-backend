@@ -40,7 +40,7 @@ struct CommentQuery {
 }
 
 async fn fetch_comments(state: &AppState, sql: &str, binds: &[i64]) -> ApiResult<Vec<CommentRow>> {
-    let mut query = sqlx::query_as::<_, CommentRow>(sql);
+    let mut query = sqlx::query_as::<_, CommentRow>(sqlx::AssertSqlSafe(sql));
     for value in binds {
         query = query.bind(value);
     }
@@ -95,7 +95,7 @@ async fn list_comments(
             params.push(Param::Int(pagination.page_size + 1));
             params.push(Param::Int(pagination.offset()));
         }
-        let mut rows = bind_all(sqlx::query_as::<_, CommentRow>(&sql), &params)
+        let mut rows = bind_all(sqlx::query_as::<_, CommentRow>(sqlx::AssertSqlSafe(sql.as_str())), &params)
             .fetch_all(&state.db)
             .await?;
         if rows.len() as i64 > pagination.page_size {

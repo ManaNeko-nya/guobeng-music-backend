@@ -280,7 +280,7 @@ async fn purge_orphans(
         "DELETE FROM favorites WHERE id IN ({marks})
          AND NOT EXISTS (SELECT 1 FROM favorite_items fi WHERE fi.favorite_id = favorites.id)"
     );
-    let mut query = sqlx::query(&sql);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
     for id in favorite_ids {
         query = query.bind(id);
     }
@@ -420,7 +420,7 @@ async fn list_favorites(
     params.push(crate::sqlutil::Param::Int(admin));
 
     let count_sql = format!("SELECT COUNT(*) {from_where}");
-    let total = crate::sqlutil::bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &params)
+    let total = crate::sqlutil::bind_all(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql.as_str())), &params)
         .fetch_one(&state.db)
         .await?;
 
@@ -447,7 +447,7 @@ async fn list_favorites(
         page_params.push(crate::sqlutil::Param::Int(pagination.offset()));
     }
     let mut rows = crate::sqlutil::bind_all(
-        sqlx::query_as::<_, FavoriteRow>(&sql),
+        sqlx::query_as::<_, FavoriteRow>(sqlx::AssertSqlSafe(sql.as_str())),
         &page_params,
     )
     .fetch_all(&state.db)
@@ -493,7 +493,7 @@ async fn list_favorites(
         let sql = format!(
             "SELECT favorite_id, list_id FROM favorite_items WHERE favorite_id IN ({marks}) ORDER BY list_id"
         );
-        let mut query = sqlx::query_as::<_, (i64, i64)>(&sql);
+        let mut query = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(sql.as_str()));
         for id in &favorite_ids {
             query = query.bind(id);
         }
@@ -549,7 +549,7 @@ async fn set_memberships(
 
     let marks = crate::sqlutil::placeholders(ordered.len());
     let sql = format!("SELECT id FROM favorite_lists WHERE user_id = ? AND id IN ({marks})");
-    let mut query = sqlx::query_scalar::<_, i64>(&sql).bind(user_id);
+    let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str())).bind(user_id);
     for id in &ordered {
         query = query.bind(id);
     }
@@ -785,7 +785,7 @@ async fn check_batch(
          WHERE f.user_id = ? AND f.track_id IN ({marks})
            AND (al.is_public = 1 OR ? = 1)"
     );
-    let mut db_query = sqlx::query_as::<_, FavoriteRow>(&sql).bind(user.id);
+    let mut db_query = sqlx::query_as::<_, FavoriteRow>(sqlx::AssertSqlSafe(sql.as_str())).bind(user.id);
     for id in &ids {
         db_query = db_query.bind(id);
     }
@@ -798,7 +798,7 @@ async fn check_batch(
         let sql = format!(
             "SELECT favorite_id, list_id FROM favorite_items WHERE favorite_id IN ({marks}) ORDER BY list_id"
         );
-        let mut query = sqlx::query_as::<_, (i64, i64)>(&sql);
+        let mut query = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(sql.as_str()));
         for id in &favorite_ids {
             query = query.bind(id);
         }

@@ -62,7 +62,7 @@ async fn list_users(
         )
     };
     let count_sql = format!("SELECT COUNT(*) FROM users {filter}");
-    let total = bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &params)
+    let total = bind_all(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql.as_str())), &params)
         .fetch_one(&state.db)
         .await?;
     let mut page_sql = format!("SELECT * FROM users");
@@ -84,7 +84,7 @@ async fn list_users(
         params.push(Param::Int(pagination.page_size + 1));
         params.push(Param::Int(pagination.offset()));
     }
-    let mut rows = bind_all(sqlx::query_as::<_, UserRow>(&page_sql), &params)
+    let mut rows = bind_all(sqlx::query_as::<_, UserRow>(sqlx::AssertSqlSafe(page_sql.as_str())), &params)
         .fetch_all(&state.db)
         .await?;
     let mut has_more = false;

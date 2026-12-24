@@ -183,12 +183,11 @@ pub fn create_access_token(user_uuid: &str, secret: &str, ttl: i64) -> (String, 
     };
     let mut header = Header::new(Algorithm::HS256);
     header.kid = Some(key_id(secret));
-    let token = encode(
-        &header,
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
-    .unwrap_or_default();
+    let Ok(encoding_key) = EncodingKey::from_secret(secret.as_bytes()) else {
+        tracing::error!("JWT 签名密钥初始化失败");
+        return (String::new(), ttl);
+    };
+    let token = encode(&header, &claims, &encoding_key).unwrap_or_default();
     (token, ttl)
 }
 
@@ -227,13 +226,12 @@ fn verify_access_token(token: &str, secret: &str) -> Option<Claims> {
     validation.validate_exp = true;
     validation.validate_nbf = true;
     validation.leeway = 0;
-    let data = decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &validation,
-    )
-    .map_err(|err| tracing::debug!("JWT 校验失败：{err}"))
-    .ok()?;
+    let Ok(decoding_key) = DecodingKey::from_secret(secret.as_bytes()) else {
+        return None;
+    };
+    let data = decode::<Claims>(token, &decoding_key, &validation)
+        .map_err(|err| tracing::debug!("JWT 校验失败：{err}"))
+        .ok()?;
     if data.claims.typ != "access" {
         return None;
     }

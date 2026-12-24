@@ -148,7 +148,7 @@ async fn query_albums_relaxed(
     params.extend(score.params.iter().cloned().map(Param::Text));
     let rows = match tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        bind_all(sqlx::query_as::<_, AlbumCandidate>(&sql), &params).fetch_all(&state.db),
+        bind_all(sqlx::query_as::<_, AlbumCandidate>(sqlx::AssertSqlSafe(sql.as_str())), &params).fetch_all(&state.db),
     )
     .await
     {
@@ -215,7 +215,7 @@ pub(crate) async fn query_albums(
     };
     let filter = build_filter("al", &query, search, admin_flag(user));
     let count_sql = format!("SELECT COUNT(*) FROM albums al {}", filter.sql);
-    let total = bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &filter.params)
+    let total = bind_all(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql.as_str())), &filter.params)
         .fetch_one(&state.db)
         .await?;
 
@@ -251,7 +251,7 @@ pub(crate) async fn query_albums(
         params.push(Param::Int(pagination.page_size + 1));
         params.push(Param::Int(pagination.offset()));
     }
-    let mut rows = bind_all(sqlx::query_as::<_, AlbumRow>(&page_sql), &params)
+    let mut rows = bind_all(sqlx::query_as::<_, AlbumRow>(sqlx::AssertSqlSafe(page_sql.as_str())), &params)
         .fetch_all(&state.db)
         .await?;
     let mut has_more = false;
@@ -329,7 +329,7 @@ async fn recommendations(
         sql.push_str(&format!(" AND id NOT IN ({marks})"));
         params.extend(exclude.iter().copied().map(Param::Int));
     }
-    let mut ids: Vec<i64> = bind_all(sqlx::query_scalar::<_, i64>(&sql), &params)
+    let mut ids: Vec<i64> = bind_all(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str())), &params)
         .fetch_all(&state.db)
         .await?;
     if ids.is_empty() {

@@ -140,7 +140,7 @@ pub async fn export_backup(
         return Err(format!("导出目录已存在 {DB_FILE}：{}", target.display()));
     }
     let escaped = db_dest.to_string_lossy().replace('\'', "''");
-    sqlx::query(&format!("VACUUM INTO '{escaped}'"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM INTO '{escaped}'")))
         .execute(pool)
         .await
         .map_err(|err| format!("导出数据库快照失败：{err}"))?;

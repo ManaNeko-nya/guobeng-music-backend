@@ -52,7 +52,7 @@ pub trait Bindable<'q>: Sized {
     fn bind_param(self, param: &Param) -> Self;
 }
 
-impl<'q, O> Bindable<'q> for QueryAs<'q, Sqlite, O, SqliteArguments<'q>> {
+impl<'q, O> Bindable<'q> for QueryAs<'q, Sqlite, O, SqliteArguments> {
     fn bind_param(self, param: &Param) -> Self {
         match param {
             Param::Text(value) => self.bind(value.clone()),
@@ -62,7 +62,7 @@ impl<'q, O> Bindable<'q> for QueryAs<'q, Sqlite, O, SqliteArguments<'q>> {
     }
 }
 
-impl<'q, O> Bindable<'q> for QueryScalar<'q, Sqlite, O, SqliteArguments<'q>> {
+impl<'q, O> Bindable<'q> for QueryScalar<'q, Sqlite, O, SqliteArguments> {
     fn bind_param(self, param: &Param) -> Self {
         match param {
             Param::Text(value) => self.bind(value.clone()),

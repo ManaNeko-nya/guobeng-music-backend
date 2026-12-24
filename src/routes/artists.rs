@@ -68,7 +68,7 @@ async fn query_artists_relaxed(
     let params: Vec<Param> = score.params.iter().cloned().map(Param::Text).collect();
     let rows = match tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        bind_all(sqlx::query_as::<_, ArtistRow>(&sql), &params).fetch_all(&state.db),
+        bind_all(sqlx::query_as::<_, ArtistRow>(sqlx::AssertSqlSafe(sql.as_str())), &params).fetch_all(&state.db),
     )
     .await
     {
@@ -133,7 +133,7 @@ pub(crate) async fn query_artists(
     };
 
     let count_sql = format!("SELECT COUNT(*) FROM artists ar {filter}");
-    let total = bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &params)
+    let total = bind_all(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql.as_str())), &params)
         .fetch_one(&state.db)
         .await?;
 
@@ -168,7 +168,7 @@ pub(crate) async fn query_artists(
         page_params.push(Param::Int(pagination.page_size + 1));
         page_params.push(Param::Int(pagination.offset()));
     }
-    let mut rows = bind_all(sqlx::query_as::<_, ArtistRow>(&page_sql), &page_params)
+    let mut rows = bind_all(sqlx::query_as::<_, ArtistRow>(sqlx::AssertSqlSafe(page_sql.as_str())), &page_params)
         .fetch_all(&state.db)
         .await?;
     if rows.len() as i64 > pagination.page_size {
@@ -218,7 +218,7 @@ async fn artist_albums(
          ORDER BY al.release_date DESC, al.id DESC",
         clause.sql
     );
-    let mut query = sqlx::query_as::<_, crate::models::AlbumRow>(&sql).bind(artist_id);
+    let mut query = sqlx::query_as::<_, crate::models::AlbumRow>(sqlx::AssertSqlSafe(sql.as_str())).bind(artist_id);
     for value in clause.binds {
         query = query.bind(value);
     }
@@ -256,7 +256,7 @@ async fn artist_tracks(
         clause.sql
     );
     let count_sql = format!("SELECT COUNT(*) FROM tracks t JOIN albums al ON al.id = t.album_id {filter}");
-    let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql);
+    let mut count_query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql.as_str()));
     for value in &clause.binds {
         count_query = count_query.bind(value);
     }
@@ -270,7 +270,7 @@ async fn artist_tracks(
     let sql = format!(
         "{TRACK_SELECT} JOIN albums al ON al.id = t.album_id {filter} ORDER BY {order} LIMIT ? OFFSET ?"
     );
-    let mut page_query = sqlx::query_as::<_, crate::models::TrackRow>(&sql);
+    let mut page_query = sqlx::query_as::<_, crate::models::TrackRow>(sqlx::AssertSqlSafe(sql.as_str()));
     for value in &clause.binds {
         page_query = page_query.bind(value);
     }

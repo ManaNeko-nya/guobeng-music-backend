@@ -260,10 +260,10 @@ async fn upload_track(
     // 只在可见范围内查重，避免泄露他人私有专辑里的曲目信息。
     // 同时比对 SHA-256 与旧 MD5，兼容尚未回填的历史数据。
     let clause = visible_track_clause("t", Some(&user));
-    let existing = sqlx::query_as::<_, (i64, String)>(&format!(
+    let existing = sqlx::query_as::<_, (i64, String)>(sqlx::AssertSqlSafe(format!(
         "SELECT t.id, t.title FROM tracks t WHERE (t.file_md5 = ? OR t.file_sha256 = ?) AND {} LIMIT 1",
         clause.sql
-    ))
+    )))
     .bind(&upload.md5)
     .bind(&upload.sha256)
     .bind(clause.binds[0])
@@ -381,11 +381,11 @@ async fn apply_audio_replacement(
 ) -> ApiResult<()> {
     // 只在可见范围内查重，本曲自身不算冲突（允许重传同一文件）。
     let clause = visible_track_clause("t", Some(user));
-    let existing = sqlx::query_as::<_, (i64, String)>(&format!(
+    let existing = sqlx::query_as::<_, (i64, String)>(sqlx::AssertSqlSafe(format!(
         "SELECT t.id, t.title FROM tracks t
          WHERE (t.file_md5 = ? OR t.file_sha256 = ?) AND t.id <> ? AND {} LIMIT 1",
         clause.sql
-    ))
+    )))
     .bind(&upload.md5)
     .bind(&upload.sha256)
     .bind(track.id)
@@ -588,7 +588,7 @@ async fn query_tracks_relaxed(
 
     let rows = match tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        bind_all(sqlx::query_as::<_, TrackCandidate>(&sql), &params).fetch_all(&state.db),
+        bind_all(sqlx::query_as::<_, TrackCandidate>(sqlx::AssertSqlSafe(sql.as_str())), &params).fetch_all(&state.db),
     )
     .await
     {
@@ -692,7 +692,7 @@ pub(crate) async fn query_tracks(
 
     let count_sql =
         format!("SELECT COUNT(*) FROM tracks t JOIN albums al ON al.id = t.album_id {sql}");
-    let total = bind_all(sqlx::query_scalar::<_, i64>(&count_sql), &params)
+    let total = bind_all(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql.as_str())), &params)
         .fetch_one(&state.db)
         .await?;
 
@@ -721,7 +721,7 @@ pub(crate) async fn query_tracks(
         page_params.push(Param::Int(pagination.page_size + 1));
         page_params.push(Param::Int(pagination.offset()));
     }
-    let mut rows = bind_all(sqlx::query_as::<_, TrackRow>(&page_sql), &page_params)
+    let mut rows = bind_all(sqlx::query_as::<_, TrackRow>(sqlx::AssertSqlSafe(page_sql.as_str())), &page_params)
         .fetch_all(&state.db)
         .await?;
     if rows.len() as i64 > pagination.page_size {

@@ -587,7 +587,9 @@ async fn migrations_remove_dead_owner_columns() {
     let ctx = TestContext::new(true).await;
     for table in ["artists", "albums"] {
         let sql = format!("PRAGMA table_info({table})");
-        let rows = sqlx::query_as::<_, (i64, String, String, i64, Option<String>, i64)>(&sql)
+        let rows = sqlx::query_as::<_, (i64, String, String, i64, Option<String>, i64)>(
+        sqlx::AssertSqlSafe(sql.as_str()),
+    )
             .fetch_all(&ctx.pool)
             .await
             .unwrap();

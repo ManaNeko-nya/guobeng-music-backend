@@ -3,6 +3,26 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，
 版本号使用 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Security
+
+- 依赖安全升级（修复 `cargo audit` 报告的漏洞）：
+  - `sqlx` 0.8.6 → 0.9.1，`libsqlite3-sys` 0.30.1 → 0.40.0（修复 RUSTSEC-2026-0459）；
+  - `jsonwebtoken` 9.3.1 → 12.0.0，启用 `rust_crypto` 特性；`rsa` 0.9.10 → 0.10.0（修复 RUSTSEC-2023-0071）；
+  - `serde_json` 1.0.154 → 1.0.157（修复 RUSTSEC-2026-0649 / 0650 / 0659）；
+  - `url` 2.5.8 → 2.5.9（修复 RUSTSEC-2026-0592）；
+  - 移除 yanked 版本：`serde` / `serde_core` / `serde_derive` 升至 1.0.230、`pin-project-lite` 升至 0.2.19。
+- 适配 sqlx 0.9 的动态 SQL 安全接口：内部拼接的 SQL 统一以 `AssertSqlSafe` 包裹，所有值仍通过绑定参数传递。
+
+### Changed
+
+- `rust-version` 由 1.85 提升到 1.94（`sqlx 0.9.1` 的 MSRV），同步更新 `CONTRIBUTING.md`。
+- 其他依赖更新：`clap` 4.6.10、`tracing` 0.1.45、`socket2` 0.6.5。
+- GitHub Actions 更新：`actions/checkout` v7、`softprops/action-gh-release` v3；Docker 相关 Actions 保持当前版本。
+- Dependabot 配置：`open-pull-requests-limit: 0` 暂时暂停版本更新 PR（恢复时将两处改为 5），
+  忽略 `docker/build-push-action`、`docker/login-action`、`docker/setup-buildx-action`，并移除不存在的 labels 配置。
+
 ## [2.15.0] - 2026-12-24
 
 ### Added

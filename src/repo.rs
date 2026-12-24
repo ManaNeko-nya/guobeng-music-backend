@@ -31,37 +31,37 @@ SELECT c.id, c.track_id, c.user_id, c.parent_id, c.content, c.author_name, c.aut
 FROM comments c LEFT JOIN users u ON u.id = c.user_id";
 
 pub async fn fetch_artist(db: &SqlitePool, id: i64) -> Result<Option<ArtistRow>, sqlx::Error> {
-    sqlx::query_as::<_, ArtistRow>(&format!("{ARTIST_SELECT} WHERE ar.id = ?"))
+    sqlx::query_as::<_, ArtistRow>(sqlx::AssertSqlSafe(format!("{ARTIST_SELECT} WHERE ar.id = ?")))
         .bind(id)
         .fetch_optional(db)
         .await
 }
 
 pub async fn fetch_album(db: &SqlitePool, id: i64) -> Result<Option<AlbumRow>, sqlx::Error> {
-    sqlx::query_as::<_, AlbumRow>(&format!("{ALBUM_SELECT} WHERE al.id = ?"))
+    sqlx::query_as::<_, AlbumRow>(sqlx::AssertSqlSafe(format!("{ALBUM_SELECT} WHERE al.id = ?")))
         .bind(id)
         .fetch_optional(db)
         .await
 }
 
 pub async fn fetch_track(db: &SqlitePool, id: i64) -> Result<Option<TrackRow>, sqlx::Error> {
-    sqlx::query_as::<_, TrackRow>(&format!("{TRACK_SELECT} WHERE t.id = ?"))
+    sqlx::query_as::<_, TrackRow>(sqlx::AssertSqlSafe(format!("{TRACK_SELECT} WHERE t.id = ?")))
         .bind(id)
         .fetch_optional(db)
         .await
 }
 
 pub async fn fetch_comment(db: &SqlitePool, id: i64) -> Result<Option<CommentRow>, sqlx::Error> {
-    sqlx::query_as::<_, CommentRow>(&format!("{COMMENT_SELECT} WHERE c.id = ?"))
+    sqlx::query_as::<_, CommentRow>(sqlx::AssertSqlSafe(format!("{COMMENT_SELECT} WHERE c.id = ?")))
         .bind(id)
         .fetch_optional(db)
         .await
 }
 
 pub async fn list_tracks(db: &SqlitePool, album_id: i64) -> Result<Vec<TrackRow>, sqlx::Error> {
-    sqlx::query_as::<_, TrackRow>(&format!(
+    sqlx::query_as::<_, TrackRow>(sqlx::AssertSqlSafe(format!(
         "{TRACK_SELECT} WHERE t.album_id = ? ORDER BY t.order_index, t.id"
-    ))
+    )))
     .bind(album_id)
     .fetch_all(db)
     .await
@@ -103,5 +103,5 @@ pub async fn renumber_tracks(
 
 pub async fn count(db: &SqlitePool, table: &str) -> Result<i64, sqlx::Error> {
     let sql = format!("SELECT COUNT(*) FROM {table}");
-    sqlx::query_scalar(&sql).fetch_one(db).await
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str())).fetch_one(db).await
 }

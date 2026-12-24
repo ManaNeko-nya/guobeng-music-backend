@@ -24,7 +24,7 @@ pub async fn artists_brief(
     unique.dedup();
 
     let sql = format!("{ARTIST_SELECT} WHERE ar.id IN ({})", placeholders(unique.len()));
-    let mut query = sqlx::query_as::<_, ArtistRow>(&sql);
+    let mut query = sqlx::query_as::<_, ArtistRow>(sqlx::AssertSqlSafe(sql.as_str()));
     for id in &unique {
         query = query.bind(id);
     }
@@ -50,7 +50,7 @@ async fn tag_map(
         "SELECT {owner_column}, name FROM {table} WHERE {owner_column} IN ({}) ORDER BY {owner_column}, id",
         placeholders(ids.len())
     );
-    let mut query = sqlx::query_as::<_, (i64, String)>(&sql);
+    let mut query = sqlx::query_as::<_, (i64, String)>(sqlx::AssertSqlSafe(sql.as_str()));
     for id in ids {
         query = query.bind(id);
     }
@@ -73,7 +73,7 @@ pub async fn albums_brief(
     unique.dedup();
 
     let sql = format!("{ALBUM_SELECT} WHERE al.id IN ({})", placeholders(unique.len()));
-    let mut query = sqlx::query_as::<_, AlbumRow>(&sql);
+    let mut query = sqlx::query_as::<_, AlbumRow>(sqlx::AssertSqlSafe(sql.as_str()));
     for id in &unique {
         query = query.bind(id);
     }
@@ -86,7 +86,7 @@ pub async fn albums_brief(
         "SELECT album_id, artist_id, position FROM album_artists WHERE album_id IN ({}) ORDER BY album_id, position, id",
         placeholders(unique.len())
     );
-    let mut query = sqlx::query_as::<_, (i64, i64, i64)>(&sql);
+    let mut query = sqlx::query_as::<_, (i64, i64, i64)>(sqlx::AssertSqlSafe(sql.as_str()));
     for id in &unique {
         query = query.bind(id);
     }
@@ -153,7 +153,7 @@ async fn build_tracks(
         "SELECT track_id, artist_id, position FROM track_artists WHERE track_id IN ({}) ORDER BY track_id, position, id",
         placeholders(ids.len())
     );
-    let mut query = sqlx::query_as::<_, (i64, i64, i64)>(&sql);
+    let mut query = sqlx::query_as::<_, (i64, i64, i64)>(sqlx::AssertSqlSafe(sql.as_str()));
     for id in &ids {
         query = query.bind(id);
     }
@@ -213,7 +213,7 @@ pub async fn tracks_out(
     unique.sort_unstable();
     unique.dedup();
     let sql = format!("{TRACK_SELECT} WHERE t.id IN ({})", placeholders(unique.len()));
-    let mut query = sqlx::query_as::<_, TrackRow>(&sql);
+    let mut query = sqlx::query_as::<_, TrackRow>(sqlx::AssertSqlSafe(sql.as_str()));
     for id in &unique {
         query = query.bind(id);
     }
@@ -232,7 +232,7 @@ pub async fn tracks_with_album(
     unique.sort_unstable();
     unique.dedup();
     let sql = format!("{TRACK_SELECT} WHERE t.id IN ({})", placeholders(unique.len()));
-    let mut query = sqlx::query_as::<_, TrackRow>(&sql);
+    let mut query = sqlx::query_as::<_, TrackRow>(sqlx::AssertSqlSafe(sql.as_str()));
     for id in &unique {
         query = query.bind(id);
     }

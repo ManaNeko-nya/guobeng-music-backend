@@ -195,7 +195,7 @@ async fn assert_artists_exist(
     }
     let marks = placeholders(ids.len());
     let sql = format!("SELECT id FROM artists WHERE id IN ({marks})");
-    let mut query = sqlx::query_scalar::<_, i64>(&sql);
+    let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str()));
     for id in ids {
         query = query.bind(id);
     }
@@ -219,7 +219,7 @@ async fn sync_join_rows(
     ordered: &[i64],
 ) -> Result<(), sqlx::Error> {
     if ordered.is_empty() {
-        sqlx::query(&format!("DELETE FROM {table} WHERE {column} = ?"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE {column} = ?")))
             .bind(parent_id)
             .execute(&mut *exec)
             .await?;
@@ -229,7 +229,7 @@ async fn sync_join_rows(
     let sql = format!(
         "DELETE FROM {table} WHERE {column} = ? AND artist_id NOT IN ({marks})"
     );
-    let mut query = sqlx::query(&sql).bind(parent_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(parent_id);
     for id in ordered {
         query = query.bind(id);
     }
@@ -240,7 +240,7 @@ async fn sync_join_rows(
             "INSERT INTO {table} ({column}, artist_id, position) VALUES (?, ?, ?)
              ON CONFLICT({column}, artist_id) DO UPDATE SET position = excluded.position"
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(parent_id)
             .bind(artist_id)
             .bind(index as i64)
@@ -399,14 +399,14 @@ async fn set_tags(
     owner_id: i64,
     names: &[String],
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!("DELETE FROM {table} WHERE {owner_column} = ?"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE {owner_column} = ?")))
         .bind(owner_id)
         .execute(&mut *exec)
         .await?;
     for name in names {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT OR IGNORE INTO {table} ({owner_column}, name) VALUES (?, ?)"
-        ))
+        )))
         .bind(owner_id)
         .bind(name)
         .execute(&mut *exec)

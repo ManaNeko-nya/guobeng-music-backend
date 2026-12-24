@@ -4,7 +4,7 @@
 
 ## 开发环境
 
-- Rust 1.85 或更新（`rust-version = "1.85"`，edition 2021）；
+- Rust 1.94 或更新（`rust-version = "1.94"`，edition 2021）；
 - 无需外部数据库或 Python，SQLite 与迁移都随程序内置；
 - 仅修改本仓库内文件；不要提交 `data/`、`dist/`、`target/`、密钥或任何真实用户数据。
 

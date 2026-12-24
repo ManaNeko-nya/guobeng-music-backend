@@ -50,7 +50,9 @@ async fn list_history(
     let filter = format!("WHERE h.user_id = ? AND {}", visible_history_sql());
     let base_params = vec![Param::Int(user.id), Param::Int(admin)];
     let total: i64 = bind_all(
-        sqlx::query_scalar(&format!("SELECT COUNT(*) FROM listen_history h {filter}")),
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM listen_history h {filter}"
+        ))),
         &base_params,
     )
     .fetch_one(&state.db)
@@ -84,7 +86,7 @@ async fn list_history(
         params.push(Param::Int(pagination.page_size + 1));
         params.push(Param::Int(pagination.offset()));
     }
-    let mut rows = bind_all(sqlx::query_as::<_, HistoryRow>(&page_sql), &params)
+    let mut rows = bind_all(sqlx::query_as::<_, HistoryRow>(sqlx::AssertSqlSafe(page_sql.as_str())), &params)
         .fetch_all(&state.db)
         .await?;
     let mut has_more = false;
