@@ -5,15 +5,17 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
-    open-pull-requests-limit: 5
-    labels:
-      - "dependencies"
+    # 暂时暂停版本更新 PR（0 = 暂停）；确认恢复时改回 5
+    open-pull-requests-limit: 0
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "monthly"
-    open-pull-requests-limit: 5
-    labels:
-      - "dependencies"
-      - "ci"
+    # 暂时暂停版本更新 PR（0 = 暂停）；确认恢复时改回 5
+    open-pull-requests-limit: 0
+    # Docker 相关 Actions 不自动升级
+    ignore:
+      - dependency-name: "docker/build-push-action"
+      - dependency-name: "docker/login-action"
+      - dependency-name: "docker/setup-buildx-action"
