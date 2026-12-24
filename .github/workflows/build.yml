@@ -123,7 +123,7 @@ jobs:
 
       - name: 构建并推送镜像（linux/amd64）
         if: matrix.arch == 'x86_64'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
