@@ -56,9 +56,9 @@ database is shaped or where files live.
 - Audio uploads up to 1GB per file, supporting mp3 / flac / wav / m4a / aac / ogg / opus. The server computes
   SHA-256 and MD5 (MD5 is deprecated); `/files/upload?kind=audio`, album uploads and audio replacement all reject
   duplicates by either hash with 409, naming the existing track ID. Generic uploads support an `Idempotency-Key`
-  header for safe retries, with at most 2 uploads processed concurrently. Each IP is limited to 10 uploads per
-  minute by default (429 when exceeded), and uploads are rejected with 507 when the media quota or the disk free
-  watermark is reached
+  header for safe retries. Upload rate limits (10 per IP per minute by default, 429 when exceeded) and the global
+  concurrency gate (2 uploads) apply to regular users only; `admin` / `root` are exempt for batch uploads. Uploads
+  are rejected with 507 when the media quota or the disk free watermark is reached (applies to all roles)
 - Or store just an external `http(s)` audio URL and keep the bytes off the server
 - Tracks can move between albums, change artists and tags, and be reordered; `order_index` is compacted
   automatically with no gaps
@@ -220,8 +220,8 @@ The image listens on `0.0.0.0:8000` and `[::]:8000`, keeping configuration and d
   `MUSIC_SERVER_PASSWORD_MIN_LENGTH`, which takes precedence
 - `log_format`: `text` (default) or `json`; `LOG_FORMAT` takes precedence; logs always go to `data/server.log` only
 - `search_max_candidates`: fuzzy search candidate cap (100–100000, default 5000); `MUSIC_SERVER_SEARCH_MAX_CANDIDATES` wins
-- `upload_rate_limit_per_minute`: uploads per IP per minute (0–600, 0 disables, default 10);
-  `MUSIC_SERVER_UPLOAD_RATE_LIMIT` wins
+- `upload_rate_limit_per_minute`: uploads per IP per minute for regular users (0–600, 0 disables, default 10;
+  `admin` / `root` are exempt); `MUSIC_SERVER_UPLOAD_RATE_LIMIT` wins
 - `media_quota_mb`: media directory quota in MB (0 = unlimited); `MUSIC_SERVER_MEDIA_QUOTA_MB` wins
 - `disk_min_free_mb`: minimum free disk space required for uploads in MB (0 disables, default 256);
   `MUSIC_SERVER_DISK_MIN_FREE_MB` wins

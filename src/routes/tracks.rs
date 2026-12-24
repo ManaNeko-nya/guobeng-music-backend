@@ -13,8 +13,8 @@ use crate::cursor::{self, Cursor, CursorKey, Direction};
 use crate::dto::{lyrics_out, LyricsOut, Page, TrackOut, TrackWithAlbum};
 use crate::error::{ok, ApiResult, AppError};
 use crate::extract::{
-    field_text_limited, ApiJson, ApiMultipart, ApiPath, ApiQuery, ClientInfo, CurrentUser,
-    OptionalUser, Pagination,
+    field_text_limited, ApiJson, ApiMultipart, ApiPath, ApiQuery, CurrentUser, OptionalUser,
+    Pagination,
 };
 use crate::hydrate;
 use crate::lyrics::normalize_lrc;
@@ -179,14 +179,12 @@ async fn upload_track(
     State(state): State<AppState>,
     ApiPath(album_id): ApiPath<i64>,
     CurrentUser(user): CurrentUser,
-    client: ClientInfo,
     ApiMultipart(mut multipart): ApiMultipart,
 ) -> ApiResult<crate::error::ApiOk<TrackOut>> {
     require_admin(&user)?;
     let album = visible_album(&state.db, album_id, Some(&user)).await?;
-    state.check_upload_throttle(&client.ip).await?;
+    // 歌曲/音源上传仅管理员与 root 可调用，不做频率与并发限制；仍保留磁盘水位、配额与文件校验。
     let room = state.upload_room().await?;
-    let _upload_slot = state.acquire_upload_slot()?;
 
     let mut saved: Option<SavedUpload> = None;
     let mut title: Option<String> = None;
@@ -440,14 +438,12 @@ async fn replace_track_audio(
     State(state): State<AppState>,
     ApiPath(track_id): ApiPath<i64>,
     CurrentUser(user): CurrentUser,
-    client: ClientInfo,
     ApiMultipart(multipart): ApiMultipart,
 ) -> ApiResult<crate::error::ApiOk<TrackWithAlbum>> {
     require_admin(&user)?;
     let (track, _) = visible_track(&state.db, track_id, Some(&user)).await?;
-    state.check_upload_throttle(&client.ip).await?;
+    // 仅管理员与 root 可换源，不做频率与并发限制；仍保留磁盘水位、配额与文件校验。
     let room = state.upload_room().await?;
-    let _upload_slot = state.acquire_upload_slot()?;
 
     let (upload, duration_raw) = parse_audio_form(&state, &user, multipart, room).await?;
     let outcome = match parse_form_duration(duration_raw.as_deref().unwrap_or_default()) {

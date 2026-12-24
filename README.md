@@ -46,8 +46,9 @@ REST 契约。前端只需要面对 JSON 与静态媒体，不需要关心数据
 - 内容（艺人 / 专辑 / 歌曲 / 歌词）的上传、新增、编辑、删除、换源与排序仅管理员可操作
 - 音频上传：单文件最大 1GB，支持 mp3 / flac / wav / m4a / aac / ogg / opus；
   服务端计算 SHA-256 与 MD5（MD5 已弃用），`/files/upload?kind=audio`、专辑上传与换源都按双哈希查重，
-  重复返回 409 并告知已有歌曲 ID；通用上传支持 `Idempotency-Key` 幂等重试，全局最多同时处理 2 个上传请求；
-  同一 IP 每分钟默认最多上传 10 次，超过返回 429；支持媒体目录配额与磁盘最小可用空间水位（不足返回 507）
+  重复返回 409 并告知已有歌曲 ID；通用上传支持 `Idempotency-Key` 幂等重试；
+  上传频率（默认每 IP 每分钟 10 次）与并发（全局 2 个）限制**仅针对普通用户**，`admin` / `root` 豁免以便批量上传；
+  支持媒体目录配额与磁盘最小可用空间水位（不足返回 507，对所有角色生效）
 - 也可以只保存外部 `http(s)` 音频地址，不占服务器空间
 - 歌曲可换专辑、改歌手、改标签、拖拽排序；顺序自动压实，不留空洞
 - 专属接口更换音源：歌曲 ID、歌词、评论、收藏与播放历史全部保留
@@ -185,7 +186,7 @@ docker run -d --name guobeng-music \
 - `password_min_length`：密码最小长度（8–128，默认 12）；也可用 `MUSIC_SERVER_PASSWORD_MIN_LENGTH` 覆盖，环境变量优先
 - `log_format`：日志格式 `text`（默认）/ `json`；环境变量 `LOG_FORMAT` 优先；日志只写 `data/server.log`
 - `search_max_candidates`：模糊搜索候选上限（100–100000，默认 5000）；`MUSIC_SERVER_SEARCH_MAX_CANDIDATES` 优先
-- `upload_rate_limit_per_minute`：单 IP 每分钟上传上限（0–600，0 关闭，默认 10）；`MUSIC_SERVER_UPLOAD_RATE_LIMIT` 优先
+- `upload_rate_limit_per_minute`：普通用户单 IP 每分钟上传上限（0–600，0 关闭，默认 10；`admin`/`root` 豁免）；`MUSIC_SERVER_UPLOAD_RATE_LIMIT` 优先
 - `media_quota_mb`：媒体目录容量配额 MB（0 不限制）；`MUSIC_SERVER_MEDIA_QUOTA_MB` 优先
 - `disk_min_free_mb`：上传要求的最小磁盘可用空间 MB（0 关闭，默认 256）；`MUSIC_SERVER_DISK_MIN_FREE_MB` 优先
 - `metrics_interval_seconds`：`data/metrics.json` 写出间隔秒（0 关闭，默认 60，范围 0 或 5–3600）；

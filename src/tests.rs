@@ -755,6 +755,46 @@ async fn upload_returns_sha256_and_rate_limits_per_ip() {
 }
 
 #[tokio::test]
+async fn admin_is_exempt_from_upload_rate_limit() {
+    let ctx = TestContext::new_with(true, |settings| {
+        settings.upload_rate_limit_per_minute = 1;
+    })
+    .await;
+    let app = ctx.app();
+    let png = b"\x89PNG\r\n\x1a\n0123456789";
+
+    let (status, reg) = register_user(&app, "limited").await;
+    assert_eq!(status, StatusCode::OK, "{reg}");
+    let user_token = token_of(&reg);
+    let (status, _, _) = upload_avatar(&app, &user_token, png).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, bytes) = upload_avatar(&app, &user_token, png).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    let (status, reg) = register_user(&app, "poweradmin").await;
+    assert_eq!(status, StatusCode::OK, "{reg}");
+    let admin_token = token_of(&reg);
+    sqlx::query("UPDATE users SET role = 'admin' WHERE username = 'poweradmin'")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    for index in 0..3 {
+        let (status, _, bytes) = upload_avatar(&app, &admin_token, png).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "admin upload {index}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+}
+
+#[tokio::test]
 async fn upload_enforces_media_quota_and_disk_watermark() {
     let ctx = TestContext::new_with(true, |settings| {
         settings.media_quota_mb = 1;

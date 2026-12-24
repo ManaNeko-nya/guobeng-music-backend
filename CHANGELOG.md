@@ -19,6 +19,9 @@
 
 ### Changed
 
+- 上传频率限制（每 IP 每分钟）与全局并发闸门（2 个）改为**仅针对普通用户**，`admin` / `root` 豁免
+  （便于批量上传歌曲、封面与音源）；专辑音频上传与换源本身仅管理员可调用，不再设频率与并发限制；
+  磁盘水位、媒体目录配额与文件大小/格式校验仍对所有角色生效。
 - `rust-version` 由 1.85 提升到 1.94（`sqlx 0.9.1` 的 MSRV），同步更新 `CONTRIBUTING.md`。
 - 其他依赖更新：`clap` 4.6.10、`tracing` 0.1.45、`socket2` 0.6.5。
 - GitHub Actions 更新：`actions/checkout` v7、`softprops/action-gh-release` v3；Docker 相关 Actions 保持当前版本。
@@ -59,11 +62,12 @@
   新增 `upload_idempotency` 表。
 - access token 的 JWT header 带 `kid`；支持通过 `MUSIC_SERVER_SECRET_KEY_PREVIOUS` 或
   `data/secret.previous.key` 配置轮换过渡期的旧密钥（旧密钥只验签，不签发新令牌）。
-- 集成测试（23 个用例）覆盖：游客门禁与探活、无效令牌 401、分页边界 422、登录/刷新轮换/限流 429
+- 集成测试（24 个用例）覆盖：游客门禁与探活、无效令牌 401、分页边界 422、登录/刷新轮换/限流 429
   及重启后限流保持、权限矩阵、Range 206/416 与路径穿越、批量收藏严格校验、上传幂等、
   上传 SHA-256 与按 IP 限流、媒体配额与磁盘水位 507、迁移结果、旧 PBKDF2 登录自动升级 Argon2id、
   默认密码最小长度 12、已移除的文档路由返回 404、API 版本头与错误码 / request_id、MD5 弃用头与 SHA-256 查询、
-  keyset 游标分页（歌曲 / 艺人 / 专辑）、备份导出/导入与校验和拒绝、历史音频哈希补算、指标文件写出且无 HTTP 暴露。
+  keyset 游标分页（歌曲 / 艺人 / 专辑）、备份导出/导入与校验和拒绝、历史音频哈希补算、指标文件写出且无 HTTP 暴露、
+  管理员/root 豁免上传限流。
 - GitHub Actions 新增 `cargo test`、macOS（arm64 / x64）与 Termux（aarch64-linux-android）构建，
   Release 附带 `SHA256SUMS.txt`。
 - 密码哈希新增 Argon2id（标准 PHC 字符串）：新用户与 root 初始密码使用 Argon2id，旧 PBKDF2 哈希

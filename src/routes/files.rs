@@ -137,9 +137,14 @@ async fn upload_file(
         }
     }
 
-    state.check_upload_throttle(&client.ip).await?;
+    // 上传频率与并发限制只针对普通用户；admin/root 可能有批量上传需求，直接放行。
+    let _upload_slot = if user.is_admin() {
+        None
+    } else {
+        state.check_upload_throttle(&client.ip).await?;
+        Some(state.acquire_upload_slot()?)
+    };
     let room = state.upload_room().await?;
-    let _upload_slot = state.acquire_upload_slot()?;
 
     let mut saved = None;
     while let Some(mut field) = multipart
