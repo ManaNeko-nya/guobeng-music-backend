@@ -605,6 +605,121 @@ async fn migrations_remove_dead_owner_columns() {
     assert_eq!(count, 6);
 }
 
+#[tokio::test]
+async fn legacy_database_migrates_and_preserves_data() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-tmp")
+        .join(format!("legacy-{}", uuid::Uuid::new_v4().simple()));
+    let data_dir = base.join("data");
+    let media_dir = data_dir.join("media");
+    for sub in ["covers", "avatars", "audio"] {
+        std::fs::create_dir_all(media_dir.join(sub)).unwrap();
+    }
+    let db_path = data_dir.join("music.db");
+
+    // 模拟 2.11 时代遗留库：owner_id 参与表级外键，并且存在多套历史索引。
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let legacy = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    for stmt in [
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL)",
+        "CREATE TABLE artists (id INTEGER PRIMARY KEY, name TEXT NOT NULL, cover_url TEXT, bio TEXT, owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        "CREATE INDEX ix_artists_owner ON artists(owner_id)",
+        "CREATE INDEX ix_artists_owner_id ON artists(owner_id)",
+        "CREATE INDEX ix_artists_created_at ON artists(created_at)",
+        "CREATE TABLE albums (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL REFERENCES artists(id) ON DELETE CASCADE, title TEXT NOT NULL, cover_url TEXT, description TEXT, album_type TEXT NOT NULL, release_year INTEGER, release_date TEXT, score REAL, owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL, view_count INTEGER NOT NULL, is_public BOOLEAN NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        "CREATE INDEX ix_albums_artist ON albums(artist_id)",
+        "CREATE INDEX ix_albums_owner_id ON albums(owner_id)",
+        "CREATE INDEX ix_albums_title ON albums(title)",
+        "CREATE INDEX ix_albums_created_at ON albums(created_at)",
+        "CREATE INDEX ix_albums_updated_at ON albums(updated_at)",
+        "CREATE TABLE tracks (id INTEGER PRIMARY KEY, album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE, title TEXT NOT NULL, order_index INTEGER NOT NULL, audio_url TEXT, file_size INTEGER, file_md5 TEXT, duration_sec REAL, lyrics TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        "INSERT INTO users (id, username) VALUES (1, 'legacy')",
+        "INSERT INTO artists (id, name, cover_url, bio, owner_id, created_at, updated_at) VALUES (1, '旧艺人', NULL, NULL, 1, '2026-01-01', '2026-01-01')",
+        "INSERT INTO albums (id, artist_id, title, cover_url, description, album_type, release_year, release_date, score, owner_id, view_count, is_public, created_at, updated_at) VALUES (1, 1, '旧专辑', '/media/covers/a.jpg', NULL, 'album', NULL, NULL, NULL, 1, 3, 1, '2026-01-01', '2026-01-01')",
+        "INSERT INTO tracks (id, album_id, title, order_index, audio_url, file_size, file_md5, duration_sec, lyrics, created_at, updated_at) VALUES (1, 1, '旧歌曲', 0, '/media/audio/a.mp3', 100, 'abc', 10.0, NULL, '2026-01-01', '2026-01-01')",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(stmt))
+            .execute(&legacy)
+            .await
+            .unwrap();
+    }
+    legacy.close().await;
+
+    let settings = fresh_settings(base, data_dir, media_dir, db_path);
+    let pool = db::init(&settings).await.unwrap();
+
+    let artist: (String, Option<String>) =
+        sqlx::query_as("SELECT name, cover_url FROM artists WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(artist, ("旧艺人".to_string(), None));
+    let album: String = sqlx::query_scalar("SELECT title FROM albums WHERE id = 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(album, "旧专辑");
+    let track: (String, i64) = sqlx::query_as(
+        "SELECT t.title, COUNT(tr.id) FROM tracks t JOIN tracks tr ON tr.album_id = t.album_id WHERE t.id = 1 GROUP BY t.id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(track, ("旧歌曲".to_string(), 1));
+
+    for table in ["artists", "albums"] {
+        let sql = format!("PRAGMA table_info({table})");
+        let rows = sqlx::query_as::<_, (i64, String, String, i64, Option<String>, i64)>(
+            sqlx::AssertSqlSafe(sql.as_str()),
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(rows.iter().all(|row| row.1 != "owner_id"), "{table} still has owner_id");
+    }
+    let artist_indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'artists' AND name NOT LIKE 'sqlite_autoindex%' ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(artist_indexes, vec!["ix_artists_created_at".to_string()]);
+    let album_indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'albums' AND name NOT LIKE 'sqlite_autoindex%' ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        album_indexes,
+        vec![
+            "ix_albums_artist".to_string(),
+            "ix_albums_created_at".to_string(),
+            "ix_albums_title".to_string(),
+            "ix_albums_updated_at".to_string(),
+        ]
+    );
+    let fk_check = sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(fk_check.is_empty(), "foreign_key_check returned rows");
+    let album_fk: String =
+        sqlx::query_scalar("SELECT \"table\" FROM pragma_foreign_key_list('albums')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(album_fk, "artists");
+}
+
 async fn upload_avatar(
     app: &Router,
     token: &str,

@@ -17,6 +17,13 @@
 - `deny.toml` 显式忽略 `chrono` 的 unmaintained 公告 RUSTSEC-2026-0543（无修复版本，仅用于受控时间处理，
   后续评估迁移），使 `cargo deny check` 与 `cargo audit` 均可通过。
 
+### Fixed
+
+- 迁移 `0002_drop_owner_id` 改为在关闭外键下重建 `artists` / `albums` 表以移除 `owner_id`：
+  旧库的 `owner_id` 参与表级外键并带有多套历史索引，`ALTER TABLE ... DROP COLUMN` 会报
+  `unknown column "owner_id" in foreign key definition`；重建后保留全部数据与其余外键关系，
+  并清除旧库遗留的重复索引。新增遗留库迁移回归测试。
+
 ### Changed
 
 - 上传频率限制（每 IP 每分钟）与全局并发闸门（2 个）改为**仅针对普通用户**，`admin` / `root` 豁免
