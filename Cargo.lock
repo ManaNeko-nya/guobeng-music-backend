@@ -838,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "guobeng-music-server"
-version = "2.15.0"
+version = "0.2.15"
 dependencies = [
  "argon2",
  "axum",
@@ -848,7 +848,6 @@ dependencies = [
  "hmac 0.12.1",
  "jsonwebtoken",
  "libc",
- "md-5 0.10.6",
  "mime_guess",
  "pbkdf2",
  "rand 0.8.8",
@@ -1272,16 +1271,6 @@ name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
-
-[[package]]
-name = "md-5"
-version = "0.10.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
-dependencies = [
- "cfg-if",
- "digest 0.10.7",
-]
 
 [[package]]
 name = "md-5"
@@ -2093,7 +2082,7 @@ dependencies = [
  "hmac 0.13.0",
  "itoa",
  "log",
- "md-5 0.11.0",
+ "md-5",
  "memchr",
  "rand 0.10.5",
  "serde",

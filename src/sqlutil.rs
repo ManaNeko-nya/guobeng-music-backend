@@ -8,9 +8,7 @@ use sqlx::{
     Sqlite, SqlitePool, Transaction,
 };
 
-/// 开启写事务：`BEGIN IMMEDIATE` 在事务开始就取写锁，
-/// 避免默认 `BEGIN` 的「先读后写」在并发下升级失败（SQLITE_BUSY 立即返回）。
-/// 拿锁本身遇到 busy 时最多重试 5 次，采用指数退避并叠加随机抖动，降低高并发写持续撞锁。
+/// 开启 IMMEDIATE 写事务，遇 SQLITE_BUSY 最多重试 5 次（指数退避 + 抖动）。
 pub async fn begin_write(
     db: &SqlitePool,
 ) -> Result<Transaction<'static, Sqlite>, sqlx::Error> {

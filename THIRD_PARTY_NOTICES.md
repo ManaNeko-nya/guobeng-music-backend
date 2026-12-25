@@ -18,10 +18,9 @@
 | `chrono` | 时间处理 | MIT OR Apache-2.0 |
 | `jsonwebtoken` | JWT 签发与验签 | MIT |
 | `argon2` | Argon2id 密码哈希 | MIT OR Apache-2.0 |
-| `pbkdf2` | 旧版 PBKDF2 哈希兼容校验 | MIT OR Apache-2.0 |
-| `hmac` | 媒体签名与旧版哈希 | MIT OR Apache-2.0 |
+| `pbkdf2` | 历史账户 PBKDF2 哈希校验 | MIT OR Apache-2.0 |
+| `hmac` | 媒体签名与历史哈希校验 | MIT OR Apache-2.0 |
 | `sha2` | SHA-256 | MIT OR Apache-2.0 |
-| `md-5` | MD5（兼容旧字段，已弃用） | MIT OR Apache-2.0 |
 | `rand` | 随机数 | MIT OR Apache-2.0 |
 | `uuid` | UUID 生成 | MIT OR Apache-2.0 |
 | `base64` | 编码 | MIT OR Apache-2.0 |

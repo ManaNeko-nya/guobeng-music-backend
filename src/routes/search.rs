@@ -1,6 +1,4 @@
-//! 统一搜索：一个入口按 `scope` 分发到歌曲 / 专辑 / 艺人。
-//!
-//! 三条分支复用各自列表接口的查询实现，条件由 `crate::search` 统一生成。
+//! 统一搜索：按 `scope` 分发到歌曲 / 专辑 / 艺人列表查询。
 
 use axum::{extract::State, routing::get, Router};
 use serde::{Deserialize, Serialize};

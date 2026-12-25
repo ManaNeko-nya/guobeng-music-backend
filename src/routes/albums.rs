@@ -204,7 +204,6 @@ pub(crate) async fn query_albums(
                 "fuzzy 搜索不支持 cursor 分页，请使用 page 分页",
             ));
         }
-        // 空结果就是空结果，不再退回默认列表。
         return query_albums_relaxed(state, pagination, user, &query, field, &keyword).await;
     }
 

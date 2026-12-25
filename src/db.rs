@@ -1,7 +1,4 @@
-//! SQLite 连接池与版本化迁移。
-//!
-//! 全新实现，不兼容旧 Python 库；媒体目录仍沿用 `data/media/{covers,avatars,audio}`。
-//! 表结构全部由 `migrations/` 目录管理，启动时通过 `sqlx::migrate!` 自动执行未应用的迁移。
+//! SQLite 连接池与迁移：表结构由 `migrations/` 管理，启动时自动执行未应用迁移。
 
 use std::time::Duration;
 
@@ -24,7 +21,7 @@ pub async fn init(settings: &Settings) -> Result<SqlitePool, String> {
 
     let pool = SqlitePoolOptions::new()
         .max_connections(MAX_CONNECTIONS)
-        // 池满时尽快失败并返回 503，而不是让请求挂 15 秒再超时。
+        // 池满时快速失败并返回 503。
         .acquire_timeout(Duration::from_secs(5))
         .connect_with(options)
         .await

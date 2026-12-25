@@ -1,7 +1,4 @@
-//! 进程内指标：定时写入 `data/metrics.json`，**不提供任何 HTTP 接口**。
-//!
-//! 指标包含请求量、状态码分布、延迟直方图、数据库连接池、存储占用、上传量与密码哈希耗时，
-//! 属于运维内部数据；按产品要求只能通过本地文件读取，不对外公开。
+//! 进程内指标：定时写入 `data/metrics.json`，仅通过本地文件读取，不提供 HTTP 接口。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};

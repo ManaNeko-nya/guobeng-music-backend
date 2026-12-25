@@ -12,7 +12,9 @@
 *.db-wal
 *.db-shm
 secret.key
+secret.previous.key
 root_password.txt
+root_password.notice.txt
 
 # ---- 旧 Python 实现：本地留着当参考，不进仓库 ----
 /python-legacy

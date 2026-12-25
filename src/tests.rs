@@ -573,16 +573,6 @@ async fn default_password_min_length_is_12() {
 }
 
 #[tokio::test]
-async fn docs_route_is_removed() {
-    let ctx = TestContext::new(true).await;
-    let app = ctx.app();
-    for uri in ["/docs", "/docs/", "/api-docs/openapi.json"] {
-        let (status, _) = request_json(&app, "GET", uri, None, None).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
-    }
-}
-
-#[tokio::test]
 async fn migrations_remove_dead_owner_columns() {
     let ctx = TestContext::new(true).await;
     for table in ["artists", "albums"] {
@@ -602,7 +592,20 @@ async fn migrations_remove_dead_owner_columns() {
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    assert_eq!(count, 6);
+    assert_eq!(count, 7);
+    for table in ["tracks", "upload_idempotency"] {
+        let sql = format!("PRAGMA table_info({table})");
+        let rows = sqlx::query_as::<_, (i64, String, String, i64, Option<String>, i64)>(
+            sqlx::AssertSqlSafe(sql.as_str()),
+        )
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        assert!(
+            rows.iter().all(|row| row.1 != "file_md5" && row.1 != "md5"),
+            "{table} still has md5"
+        );
+    }
 }
 
 #[tokio::test]
@@ -752,10 +755,6 @@ fn hex64(value: &str) -> bool {
     value.len() == 64 && value.chars().all(|ch| ch.is_ascii_hexdigit())
 }
 
-fn hex32(value: &str) -> bool {
-    value.len() == 32 && value.chars().all(|ch| ch.is_ascii_hexdigit())
-}
-
 #[tokio::test]
 async fn api_version_headers_error_codes_and_request_id() {
     let ctx = TestContext::new(true).await;
@@ -807,24 +806,11 @@ async fn api_version_headers_error_codes_and_request_id() {
 }
 
 #[tokio::test]
-async fn md5_query_is_deprecated_and_sha256_query_works() {
+async fn sha256_query_works() {
     let ctx = TestContext::new(true).await;
     let app = ctx.app();
 
-    let (status, headers, _) = send(
-        &app,
-        Request::builder()
-            .uri("/api/v1/tracks?md5=deadbeef")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers.get("deprecation").unwrap(), "true");
-    assert!(headers.get("sunset").is_some());
-    assert!(headers.get("link").is_some());
-
-    let (status, headers, _) = send(
+    let (status, _, _) = send(
         &app,
         Request::builder()
             .uri("/api/v1/tracks?sha256=abc")
@@ -833,7 +819,6 @@ async fn md5_query_is_deprecated_and_sha256_query_works() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(headers.get("deprecation").is_none());
 }
 
 #[tokio::test]
@@ -852,7 +837,6 @@ async fn upload_returns_sha256_and_rate_limits_per_ip() {
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     assert!(hex64(body["data"]["sha256"].as_str().unwrap()));
-    assert!(hex32(body["data"]["md5"].as_str().unwrap()));
 
     let (status, _, _) = upload_avatar(&app, &token, png).await;
     assert_eq!(status, StatusCode::OK);
@@ -1098,8 +1082,6 @@ async fn keyset_cursor_pagination_for_artists_and_albums() {
 
 #[tokio::test]
 async fn backfill_hashes_fills_missing_track_hashes() {
-    use md5::{Digest as _, Md5};
-
     let ctx = TestContext::new(true).await;
     let now = crate::timeutil::now_text();
     let artist_id: i64 = sqlx::query_scalar(
@@ -1141,16 +1123,12 @@ async fn backfill_hashes_fills_missing_track_hashes() {
     assert_eq!(summary.updated, 1);
     assert_eq!(summary.failed, 0);
 
-    let (md5, sha256): (Option<String>, Option<String>) =
-        sqlx::query_as("SELECT file_md5, file_sha256 FROM tracks WHERE id = ?")
+    let sha256: Option<String> =
+        sqlx::query_scalar("SELECT file_sha256 FROM tracks WHERE id = ?")
             .bind(track_id)
             .fetch_one(&ctx.pool)
             .await
             .unwrap();
-    let expected_md5: String = Md5::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
     let expected_sha: String = {
         use sha2::{Digest as _, Sha256};
         Sha256::digest(bytes)
@@ -1158,7 +1136,6 @@ async fn backfill_hashes_fills_missing_track_hashes() {
             .map(|byte| format!("{byte:02x}"))
             .collect()
     };
-    assert_eq!(md5.as_deref(), Some(expected_md5.as_str()));
     assert_eq!(sha256.as_deref(), Some(expected_sha.as_str()));
 }
 

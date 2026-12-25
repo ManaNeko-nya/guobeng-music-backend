@@ -20,6 +20,10 @@
 > Code and documentation in this repository are written with AI assistance. If that is not acceptable to you,
 > please stop using this project now.
 
+> **Testing stage**: current version `0.2.15`. The project is under testing and the API may change at any
+> time; the server makes no backward-compatibility adapters, so clients must follow the server. `/api/v1` and
+> `/api/v2` version buffers only start after a stable release.
+
 The **backend** of a personal music library: one executable and one JSON API.
 
 It models the `Artist → Album → Track` hierarchy, LRC lyrics, favorite lists, comments, play history and accounts
@@ -54,8 +58,8 @@ database is shaped or where files live.
 - Content (artists / albums / tracks / lyrics) can be uploaded, created, edited, deleted, replaced and reordered by
   admins only
 - Audio uploads up to 1GB per file, supporting mp3 / flac / wav / m4a / aac / ogg / opus. The server computes
-  SHA-256 and MD5 (MD5 is deprecated); `/files/upload?kind=audio`, album uploads and audio replacement all reject
-  duplicates by either hash with 409, naming the existing track ID. Generic uploads support an `Idempotency-Key`
+  SHA-256 and return it as `sha256`; `/files/upload?kind=audio`, album uploads and audio replacement all reject
+  duplicates by SHA-256 with 409, naming the existing track ID. Generic uploads support an `Idempotency-Key`
   header for safe retries. Upload rate limits (10 per IP per minute by default, 429 when exceeded) and the global
   concurrency gate (2 uploads) apply to regular users only; `admin` / `root` are exempt for batch uploads. Uploads
   are rejected with 507 when the media quota or the disk free watermark is reached (applies to all roles)
@@ -129,19 +133,18 @@ database is shaped or where files live.
   HEALTHCHECK / Kubernetes probes
 - Database schema is managed by versioned migrations in `migrations/`, applied automatically on startup
   (including dropping the legacy `owner_id` columns left over from 2.13.0)
-- Interface documentation is maintained as Markdown under [`docs/api/`](docs/api/README.md), split by module;
-  the server does not serve an online documentation page
-- API versioning: every response carries `X-API-Version: v1`; clients may send `X-API-Version` (unsupported returns
-  406); breaking changes only go to `/api/v2`, and deprecated features get `Deprecation` / `Sunset` / `Link`
-  headers plus at least 6 months of notice in CHANGELOG (currently deprecated: the `md5` query param and the
-  `file_md5` / `md5` fields — use `sha256`)
+- Interface documentation is maintained as Markdown under [`docs/api/`](docs/api/README.md), split by module
+- API version: every response carries `X-API-Version: v1`; clients may send `X-API-Version` (unsupported returns
+  406). Before the first stable 1.x release the API is in testing: every addition, change or removal lands directly
+  in `/api/v1`, with no old-interface copies and no backward-compatibility adapters. The contract may change at any
+  time, so clients and docs must follow the server. Parallel v1/v2 buffering starts only after 1.x
 - Error responses carry a stable `error` code and `request_id` (also exposed as `X-Request-ID`) for programmatic
   handling and troubleshooting
 - Structured logs: written to `data/server.log`; setting `LOG_FORMAT=json` emits one JSON object per line
 - Runtime metrics: request counts, status classes, latency histogram, database pool, storage usage, uploads and
   password-hash time are periodically written to `data/metrics.json`. **Logs and metrics are local files only:
   there is no `/metrics` or any HTTP endpoint for them** (privacy boundary)
-- Maintenance commands: `--backfill-hashes` computes SHA-256/MD5 for legacy local audio; `--export-backup <DIR>`
+- Maintenance commands: `--backfill-hashes` computes SHA-256 for existing local audio; `--export-backup <DIR>`
   writes a consistent DB snapshot, media copies and a checksummed `manifest.json`; `--import-backup <DIR>` verifies
   everything and restores into an empty target
 - Browser cross-origin calls are denied by default; configure allowed Origins with `MUSIC_SERVER_CORS_ORIGINS`
@@ -227,7 +230,6 @@ The image listens on `0.0.0.0:8000` and `[::]:8000`, keeping configuration and d
   `MUSIC_SERVER_DISK_MIN_FREE_MB` wins
 - `metrics_interval_seconds`: `data/metrics.json` write interval in seconds (default 60, 0 disables, range 0 or 5–3600);
   `MUSIC_SERVER_METRICS_INTERVAL_SECONDS` wins
-- Legacy keys `allow_user_audio_upload` and `admin_only_create` have no effect; they are ignored and left untouched in the file
 - The two switches are hot-reloaded within about one second; all other settings are read at startup only
 - `host` accepts an IPv4 address and `host_ipv6` an IPv6 address; an empty string disables that address family, but
   not both

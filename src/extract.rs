@@ -147,7 +147,7 @@ impl FromRequestParts<AppState> for OptionalUser {
 
 // ------------------------------ 分页 ------------------------------
 
-/// 页码与单页条数上限：两者都有上界后，OFFSET 最大值固定为 (MAX_PAGE - 1) * MAX_PAGE_SIZE。
+/// 页码与单页条数上限，保证 OFFSET 上界固定。
 pub const MAX_PAGE: i64 = 10_000;
 pub const MAX_PAGE_SIZE: i64 = 100;
 const MAX_OFFSET: i64 = (MAX_PAGE - 1) * MAX_PAGE_SIZE;
@@ -230,7 +230,7 @@ where
     }
 }
 
-/// 取出 serde 报错里反引号包裹的字段名，例如 ``missing field `name` ``。
+/// 从 serde 报错中提取反引号包裹的字段名。
 fn quoted_field(detail: &str, keyword: &str) -> Option<String> {
     let rest = &detail[detail.find(keyword)? + keyword.len()..];
     let start = rest.find('`')? + 1;
@@ -238,7 +238,7 @@ fn quoted_field(detail: &str, keyword: &str) -> Option<String> {
     Some(rest[start..end].to_string())
 }
 
-/// 把 serde 的英文报错翻译成 `{field, message}`，字段名能在报错里定位就带上。
+/// 把 serde 报错转成 `{field, message}`。
 fn json_validation_error(detail: &str) -> AppError {
     if let Some(field) = quoted_field(detail, "missing field") {
         return AppError::validation(&field, "缺少必填字段");
@@ -256,7 +256,7 @@ fn json_validation_error(detail: &str) -> AppError {
     AppError::validation("body", "请求体格式不正确")
 }
 
-/// 允许空请求体：空 body 视为 None，供 logout 这类可选 body 的接口使用。
+/// 空请求体视为 None，供可选 body 的接口使用。
 pub struct MaybeJson<T>(pub Option<T>);
 
 impl<T> FromRequest<AppState> for MaybeJson<T>

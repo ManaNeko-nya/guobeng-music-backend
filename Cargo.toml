@@ -1,6 +1,6 @@
 [package]
 name = "guobeng-music-server"
-version = "2.15.0"
+version = "0.2.15"
 edition = "2021"
 rust-version = "1.94"
 description = "个人音乐库后端：艺人 / 专辑 / 歌曲 / 歌词 / 收藏 / 历史 / 账户"
@@ -25,7 +25,6 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 argon2 = "0.6"
 hmac = "0.12"
 sha2 = "0.10"
-md-5 = "0.10"
 rand = "0.8"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"

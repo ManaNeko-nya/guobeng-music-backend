@@ -17,16 +17,16 @@ pub struct AppState {
     pub settings: Arc<Settings>,
     pub runtime: Arc<RuntimeConfig>,
     pub limiter: Arc<LoginRateLimiter>,
-    /// 按 IP 汇总的登录失败限流，防止轮换账号绕过单账号限制。
+    /// 按 IP 汇总的登录失败限流。
     pub ip_limiter: Arc<LoginRateLimiter>,
     /// 按 IP 的上传频率限制。
     pub upload_throttle: Arc<UploadThrottle>,
-    /// 同时执行密码哈希（Argon2id / 旧 PBKDF2 校验）的任务上限，防止匿名并发哈希耗尽 CPU。
+    /// 并发密码哈希上限。
     pub password_slots: Arc<Semaphore>,
-    /// 全局上传并发闸门，防止并发大文件上传打满磁盘与带宽。
+    /// 全局上传并发上限。
     pub upload_slots: Arc<Semaphore>,
     pub view_dedup: Arc<ViewDedup>,
-    /// 进程内指标（只写 data/metrics.json，不提供 HTTP 访问）。
+    /// 进程内指标，仅写 data/metrics.json。
     pub metrics: Arc<crate::metrics::Metrics>,
 }
 

@@ -1,4 +1,4 @@
-//! Guobeng Music Server 后端（Rust 版）：艺人 / 专辑 / 歌曲 / 歌词 / 收藏 / 历史 / 账户。
+//! Guobeng Music Server 后端：艺人 / 专辑 / 歌曲 / 歌词 / 收藏 / 历史 / 账户。
 
 mod backup;
 mod cursor;
@@ -85,7 +85,7 @@ struct Cli {
     /// 只初始化数据库与 root 账户后退出
     #[arg(long)]
     init_only: bool,
-    /// 扫描缺少文件哈希的本地音频，补算 MD5 与 SHA-256 后退出
+    /// 扫描缺少哈希的本地音频，补算 SHA-256 后退出
     #[arg(long)]
     backfill_hashes: bool,
     /// 导出备份（数据库一致性快照 + 媒体文件 + manifest.json）到指定空目录后退出
@@ -99,7 +99,7 @@ struct Cli {
 fn main() {
     #[cfg(windows)]
     unsafe {
-        // 让终端按 UTF-8 输出中文日志
+        // 设置终端为 UTF-8 代码页。
         windows_sys::Win32::System::Console::SetConsoleOutputCP(65001);
         windows_sys::Win32::System::Console::SetConsoleCP(65001);
     }
@@ -188,10 +188,8 @@ fn run() -> Result<(), String> {
     })
 }
 
-/// 日志只写入本地文件 `data/server.log`（不对外提供任何 HTTP 日志接口）：
-/// 请求线程只把日志事件丢进有界队列，队列满就丢弃，绝不等待磁盘或终端。
-/// 这样即使 stdout/文件系统卡住，业务请求也不会被日志拖死。
-/// `LOG_FORMAT=json` 时每行输出一个 JSON 对象，便于日志系统采集。
+/// 日志写入本地 `data/server.log`：事件进入有界队列，队列满即丢弃，不阻塞请求；
+/// `LOG_FORMAT=json` 时每行输出一个 JSON 对象。
 fn init_tracing(
     debug: bool,
     log_format: &str,
@@ -254,7 +252,7 @@ fn init_tracing(
     }
 }
 
-/// 自定义 JSON 日志格式器：不引入额外依赖，把 tracing 事件序列化为单行 JSON。
+/// 把 tracing 事件序列化为单行 JSON。
 struct JsonLogFormatter;
 
 struct JsonFieldVisitor(serde_json::Map<String, serde_json::Value>);
@@ -392,7 +390,7 @@ async fn ensure_root_account(
     .await
     .map_err(|err| format!("创建 root 账户失败：{err}"))?;
 
-    // root_password.txt 只放纯密码，方便脚本 `cat` 直接读取；说明单独放 notice 文件。
+    // root_password.txt 只放纯密码，说明放在 root_password.notice.txt。
     let file = settings.data_dir.join("root_password.txt");
     let notice_file = settings.data_dir.join("root_password.notice.txt");
     std::fs::write(&file, format!("{password}\n"))
@@ -457,9 +455,6 @@ fn cors_layer(settings: &Settings) -> CorsLayer {
     let exposed = [
         HeaderName::from_static("x-request-id"),
         HeaderName::from_static("x-api-version"),
-        HeaderName::from_static("deprecation"),
-        HeaderName::from_static("sunset"),
-        HeaderName::from_static("link"),
     ];
     if settings.cors_origins.iter().any(|origin| origin == "*") {
         return CorsLayer::new()
@@ -480,13 +475,10 @@ fn cors_layer(settings: &Settings) -> CorsLayer {
         .expose_headers(exposed)
 }
 
-/// 请求处理的硬上限：慢查询/卡住的请求不能无限占用连接。
-/// 上传类接口读 body 可能很久，单独豁免。
+/// 请求处理超时；上传接口读 body 较慢，豁免此上限。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 游客关闭时的全局门禁。登录流程本身（含刷新令牌）必须放行，
-/// 否则 access token 过期后无法续期，只能反复重新登录；
-/// 健康探针 `/health`、`/healthz` 也必须始终放行，否则容器编排会反复重启。
+/// 游客关闭时的全局门禁；登录 / 注册 / 刷新与探活 `/health`、`/healthz` 始终放行。
 async fn guest_gate(
     State(state): State<AppState>,
     request: Request<axum::body::Body>,
@@ -534,12 +526,7 @@ async fn guest_gate(
     }
 }
 
-/// 旧 `md5` 参数的弃用截止时间（HTTP-date，写入 `Sunset` 响应头）。
-const MD5_SUNSET_HTTP_DATE: &str = "Wed, 30 Jun 2027 23:59:59 GMT";
-const DEPRECATION_DOC_LINK: &str =
-    "<https://github.com/ManaNeko-nya/guobeng-music-backend/blob/main/docs/api/15-%E7%89%88%E6%9C%AC%E4%B8%8E%E5%BC%83%E7%94%A8%E7%AD%96%E7%95%A5.md>; rel=\"deprecation\"";
-
-/// 请求带了 `X-API-Version` 但不是受支持版本时返回 None 表示拒绝（406）。
+/// `X-API-Version` 为空或受支持时返回 true，否则返回 406。
 fn request_api_version_ok(headers: &axum::http::HeaderMap) -> bool {
     match headers
         .get("x-api-version")
@@ -554,20 +541,7 @@ fn request_api_version_ok(headers: &axum::http::HeaderMap) -> bool {
     }
 }
 
-/// 是否使用了已弃用的 `md5` 查询参数（/api/v1/tracks?md5=...）。
-fn uses_deprecated_md5_param(path: &str, query: Option<&str>) -> bool {
-    if path != format!("{API_PREFIX}/tracks") {
-        return false;
-    }
-    let Some(query) = query else { return false };
-    query.split('&').any(|pair| {
-        let key = pair.split('=').next().unwrap_or("");
-        key == "md5"
-    })
-}
-
-/// 把 request_id 注入 JSON 错误响应体，客户端无需读响应头也能带上排障标识。
-/// 仅处理 Content-Length 不超过 64KB 的 JSON 错误响应；其余响应原样返回。
+/// 向不超过 64KB 的 JSON 错误响应体注入 request_id，其余响应原样返回。
 async fn inject_request_id(response: Response, request_id: &str) -> Response {
     if !response.status().is_client_error() && !response.status().is_server_error() {
         return response;
@@ -618,11 +592,9 @@ async fn request_context(
         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    let query = request.uri().query().map(|value| value.to_string());
     let started = Instant::now();
     let streaming_upload = path.contains("/upload") || path.contains("/audio");
     let version_ok = request_api_version_ok(request.headers());
-    let deprecated_md5 = uses_deprecated_md5_param(&path, query.as_deref());
 
     let mut response = if !version_ok {
         AppError::new(
@@ -661,12 +633,6 @@ async fn request_context(
     response
         .headers_mut()
         .insert("x-api-version", HeaderValue::from_static(API_VERSION_TAG));
-    if deprecated_md5 {
-        let headers = response.headers_mut();
-        headers.insert("deprecation", HeaderValue::from_static("true"));
-        headers.insert("sunset", HeaderValue::from_static(MD5_SUNSET_HTTP_DATE));
-        headers.insert("link", HeaderValue::from_static(DEPRECATION_DOC_LINK));
-    }
     let headers = response.headers_mut();
     for (name, value) in [
         ("x-content-type-options", "nosniff"),
@@ -837,8 +803,7 @@ async fn bind_listeners(
     Ok(listeners)
 }
 
-/// 绑定单个监听并开启 TCP keepalive；IPv6 socket 强制只处理 IPv6，
-/// 由独立的 IPv4 socket 负责 IPv4，避免系统默认双栈策略导致二选一。
+/// 绑定监听并开启 TCP keepalive；IPv6 socket 强制 V6ONLY，与 IPv4 socket 独立。
 async fn bind_listener(address: &str) -> Result<tokio::net::TcpListener, String> {
     let addr: SocketAddr = address
         .parse()

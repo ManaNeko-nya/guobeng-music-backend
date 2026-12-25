@@ -41,7 +41,6 @@ struct IdempotentUploadRow {
     size: i64,
     content_type: Option<String>,
     kind: String,
-    md5: String,
     sha256: Option<String>,
 }
 
@@ -53,7 +52,6 @@ impl IdempotentUploadRow {
             size: self.size.max(0) as u64,
             content_type: self.content_type,
             kind: self.kind,
-            md5: self.md5,
             sha256: self.sha256.unwrap_or_default(),
         }
     }
@@ -86,7 +84,7 @@ async fn find_idempotent_upload(
     key: &str,
 ) -> ApiResult<Option<IdempotentUploadRow>> {
     let row = sqlx::query_as::<_, IdempotentUploadRow>(
-        "SELECT url, filename, size, content_type, kind, md5, sha256
+        "SELECT url, filename, size, content_type, kind, sha256
          FROM upload_idempotency WHERE user_id = ? AND idem_key = ?",
     )
     .bind(user_id)
@@ -137,7 +135,7 @@ async fn upload_file(
         }
     }
 
-    // 上传频率与并发限制只针对普通用户；admin/root 可能有批量上传需求，直接放行。
+    // 上传限流仅针对普通用户，admin/root 豁免。
     let _upload_slot = if user.is_admin() {
         None
     } else {
@@ -160,13 +158,11 @@ async fn upload_file(
         return Err(AppError::bad_request("缺少上传文件"));
     };
 
-    // 音频上传前先查重：避免重复上传后在建设歌曲时 409，留下无人引用的孤儿文件。
-    // 同时检查 SHA-256（新）与 MD5（旧数据兼容）。
+    // 音频上传前按 SHA-256 查重。
     if upload.kind == KIND_AUDIO {
         let existing = sqlx::query_as::<_, (i64, String)>(
-            "SELECT id, title FROM tracks WHERE file_md5 = ? OR file_sha256 = ? LIMIT 1",
+            "SELECT id, title FROM tracks WHERE file_sha256 = ? LIMIT 1",
         )
-        .bind(&upload.md5)
         .bind(&upload.sha256)
         .fetch_optional(&state.db)
         .await?;
@@ -194,8 +190,8 @@ async fn upload_file(
                 .await?;
             sqlx::query(
                 "INSERT INTO upload_idempotency
-                 (user_id, idem_key, kind, url, filename, size, content_type, md5, sha256, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 (user_id, idem_key, kind, url, filename, size, content_type, sha256, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(user.id)
             .bind(key)
@@ -204,7 +200,6 @@ async fn upload_file(
             .bind(&upload.filename)
             .bind(upload.size as i64)
             .bind(&upload.content_type)
-            .bind(&upload.md5)
             .bind(&upload.sha256)
             .bind(&now)
             .execute(&mut *tx)
@@ -233,7 +228,6 @@ async fn upload_file(
         size: upload.size,
         content_type: upload.content_type,
         kind: upload.kind,
-        md5: upload.md5,
         sha256: upload.sha256,
     }))
 }

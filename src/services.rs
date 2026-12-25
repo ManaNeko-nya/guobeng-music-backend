@@ -94,8 +94,7 @@ pub async fn visible_track(
     Ok((track, album))
 }
 
-/// 媒体路径对当前查看者是否可见：音频按所属专辑可见性，专辑封面按专辑可见性，
-/// 艺人封面与用户头像公开；尚未挂到内容上的上传文件仅上传者本人与管理员可见。
+/// 媒体可见性：音频与专辑封面随专辑，艺人封面与头像公开，未挂载上传仅上传者与管理员可见。
 pub async fn visible_media_path(
     db: &SqlitePool,
     url: &str,
@@ -293,7 +292,6 @@ pub struct NewTrack {
     pub title: String,
     pub audio_url: Option<String>,
     pub file_size: Option<i64>,
-    pub file_md5: Option<String>,
     pub file_sha256: Option<String>,
     pub duration_sec: Option<f64>,
     pub order_index: Option<i64>,
@@ -337,16 +335,15 @@ pub async fn create_track(
 
     let now = now_text();
     let track_id: i64 = sqlx::query_scalar(
-        "INSERT INTO tracks (album_id, title, order_index, audio_url, file_size, file_md5,
+        "INSERT INTO tracks (album_id, title, order_index, audio_url, file_size,
                              file_sha256, duration_sec, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(album.id)
     .bind(&title)
     .bind(position)
     .bind(&input.audio_url)
     .bind(input.file_size)
-    .bind(&input.file_md5)
     .bind(&input.file_sha256)
     .bind(input.duration_sec)
     .bind(&now)

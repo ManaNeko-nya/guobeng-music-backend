@@ -152,8 +152,6 @@ pub struct TrackOut {
     pub order_index: i64,
     pub audio_url: Option<String>,
     pub file_size: Option<i64>,
-    /// 已弃用（将在 v2 移除），请改用 `file_sha256`。
-    pub file_md5: Option<String>,
     pub file_sha256: Option<String>,
     pub duration_sec: Option<f64>,
     pub has_lyrics: bool,
@@ -268,8 +266,6 @@ pub struct UploadOut {
     pub size: u64,
     pub content_type: Option<String>,
     pub kind: String,
-    /// 已弃用（将在 v2 移除），请改用 `sha256`。
-    pub md5: String,
     pub sha256: String,
 }
 

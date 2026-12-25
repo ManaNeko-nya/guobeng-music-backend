@@ -1,7 +1,4 @@
-//! 进程级配置：命令行 > 环境变量 > 根目录 config.json > 默认值。
-//!
-//! 只读一次：端口与数据目录改完必须重启；业务开关见 runtime_config。
-//! config.json 中缺失的键会在启动时按默认值补齐写回，避免用户看不到可选项。
+//! 进程级配置：命令行 > 环境变量 > config.json > 默认值；端口与数据目录需重启，业务开关见 runtime_config。
 
 use std::{
     fs,
@@ -15,7 +12,7 @@ use serde_json::{Map, Value};
 
 pub const APP_NAME: &str = "Guobeng Music Server";
 pub const API_PREFIX: &str = "/api/v1";
-pub const API_VERSION: &str = "2.15.0";
+pub const API_VERSION: &str = "0.2.15";
 /// 当前 URL 主版本号，写入所有响应的 `X-API-Version` 头。
 pub const API_VERSION_TAG: &str = "v1";
 pub const SUPPORTED_API_VERSIONS: &[&str] = &[API_VERSION_TAG];
@@ -229,8 +226,7 @@ impl Settings {
     }
 }
 
-/// 程序自身所在目录：`config.json` 与 `data/` 默认落在这里，
-/// 与启动时的工作目录无关，避免从任意目录启动就多出一份空库。
+/// 程序自身所在目录：`config.json` 与 `data/` 默认位于此，与工作目录无关。
 fn exe_dir() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|err| format!("无法获取程序路径：{err}"))?;
     exe.parent()
@@ -522,10 +518,7 @@ pub fn read_config_object(path: &Path) -> Map<String, Value> {
     }
 }
 
-/// 确保唯一配置文件存在且含全部可配置项；已有值一律不动。
-///
-/// 写入的是**默认值**而不是本次启动的实际值：命令行临时覆盖不该被固化进文件，
-/// 否则一次 `--port 9000` 会永久改掉默认端口。
+/// 确保 config.json 存在并补齐缺失键；已有值不动，新增键写默认值。
 pub fn ensure_config(base_dir: &Path) {
     let path = base_dir.join("config.json");
     let existed = path.exists();
@@ -593,10 +586,7 @@ pub fn ensure_config(base_dir: &Path) {
     }
 }
 
-/// 轮换过渡期接受的旧密钥：
-/// - 环境变量 `MUSIC_SERVER_SECRET_KEY_PREVIOUS`（逗号分隔，可放多个）；
-/// - 或 `data/secret.previous.key`（与主密钥文件同样的单行格式，便于直接重命名旧文件）。
-/// 旧密钥只用于验签，不会用于签发新令牌。
+/// 轮换过渡期的旧密钥（`MUSIC_SERVER_SECRET_KEY_PREVIOUS` 逗号分隔或 `data/secret.previous.key`），只验签不签发。
 fn load_previous_secrets(data_dir: &Path, primary: &str) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     let mut push = |key: &str| {

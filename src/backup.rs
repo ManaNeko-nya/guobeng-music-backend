@@ -1,11 +1,5 @@
-//! 备份导出 / 导入（仅命令行维护命令，不提供公开 HTTP 接口）。
-//!
-//! 备份目录结构：
-//! - `music.db`：`VACUUM INTO` 生成的一致性 SQLite 快照；
-//! - `media/`：媒体目录的完整副本；
-//! - `manifest.json`：格式版本、数据库与每个媒体文件的 SHA-256 与大小。
-//!
-//! 导入前会先校验 manifest、全部校验和与路径安全，目标目录非空时拒绝覆盖。
+//! 备份导出 / 导入（仅命令行）：`music.db` 快照、`media/` 副本与 SHA-256 `manifest.json`。
+//! 导入前校验 manifest、全部校验和与路径安全，目标目录非空时拒绝。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -237,7 +231,7 @@ pub async fn import_backup(settings: &Settings, source: &Path) -> Result<BackupR
         ));
     }
 
-    // 先完整校验，再写入任何文件，避免校验失败留下半成品。
+    // 先校验全部文件，再写入目标。
     let db_source = source.join(DB_FILE);
     let (database_bytes, database_sha) = crate::fileutil::sha256_file(&db_source)
         .await

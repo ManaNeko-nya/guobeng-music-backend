@@ -1,6 +1,4 @@
-//! keyset 分页游标：把上一页最后一条的排序键与 id 编码成 base64url(JSON)。
-//!
-//! 游标是不透明字符串，客户端只应原样回传；解析失败统一返回 422（`query.cursor`）。
+//! keyset 分页游标：base64url(JSON) 编码排序键与 id；解析失败返回 422。
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
@@ -136,9 +134,7 @@ pub enum Direction {
     Desc,
 }
 
-/// 生成 keyset 过滤条件（不含前导 AND），并按顺序把绑定值追加到 `params`。
-///
-/// 排序必须是 `(expr, id_expr)` 同向（升序都用 `>`，降序都用 `<`）。
+/// 生成 keyset 条件（不含前导 AND），绑定值追加到 `params`；`expr` 与 `id_expr` 须同向排序。
 pub fn keyset_condition(
     expr: &str,
     id_expr: &str,

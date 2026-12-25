@@ -1,5 +1,4 @@
-//! 时间处理：数据库统一存 UTC，文本格式固定为 `YYYY-MM-DD HH:MM:SS.ffffff`，
-//! 这样按字符串排序即按时间排序；对外输出转成 ISO 8601（T 分隔，微秒为 0 时省略）。
+//! 时间处理：数据库存 UTC 文本 `YYYY-MM-DD HH:MM:SS.ffffff`，对外输出 ISO 8601 UTC。
 
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 
@@ -28,7 +27,7 @@ pub fn opt_iso(stored: &Option<String>) -> Option<String> {
 }
 
 /// 接受 RFC3339（含时区/Z）或本地 naive 时间，统一换成 UTC 存储格式。
-/// naive 输入按服务所在系统的本地时区解释，再换算成 UTC，避免把北京时间当 UTC 存。
+/// naive 时间按系统本地时区解释后转 UTC。
 pub fn normalize_input(raw: &str) -> Option<String> {
     let text = raw.trim();
     if text.is_empty() {

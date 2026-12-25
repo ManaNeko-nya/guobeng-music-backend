@@ -1,4 +1,4 @@
-//! 请求体结构：字段语义与校验规则对齐原 API（含「显式 null」与「未传」的区分）。
+//! 请求体结构与校验（区分「未传」与「显式 null」）。
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Deserializer};
@@ -302,7 +302,7 @@ pub struct TrackUpdate {
     /// 参与艺人，顺序即展示顺序；至少一位。传了才重建关联。
     #[serde(default)]
     pub artist_ids: Option<Vec<i64>>,
-    /// 移动到另一张专辑；不传表示不换。需要同时拥有目标专辑。
+    /// 移动到另一张专辑；不传表示不换。
     #[serde(default)]
     pub album_id: Option<i64>,
     /// 在目标专辑内的位置（0 起）。不传时换专辑追加到末尾、不换则保持原位。

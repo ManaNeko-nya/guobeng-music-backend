@@ -91,7 +91,7 @@ impl AppError {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, message)
     }
 
-    /// 请求结构校验失败（对应 FastAPI 的 422），细节放进 data.errors。
+    /// 请求结构校验失败（422），细节放进 data.errors。
     pub fn validation(field: &str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::UNPROCESSABLE_ENTITY,

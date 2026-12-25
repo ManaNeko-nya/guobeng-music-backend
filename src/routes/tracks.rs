@@ -126,7 +126,6 @@ async fn add_track(
             title: payload.title.clone(),
             audio_url,
             file_size: None,
-            file_md5: None,
             file_sha256: None,
             duration_sec: payload.duration_sec,
             order_index: payload.order_index,
@@ -183,7 +182,7 @@ async fn upload_track(
 ) -> ApiResult<crate::error::ApiOk<TrackOut>> {
     require_admin(&user)?;
     let album = visible_album(&state.db, album_id, Some(&user)).await?;
-    // 歌曲/音源上传仅管理员与 root 可调用，不做频率与并发限制；仍保留磁盘水位、配额与文件校验。
+    // 音频上传/换源仅管理员可调用，不做频率与并发限制，仍检查配额、磁盘水位与文件校验。
     let room = state.upload_room().await?;
 
     let mut saved: Option<SavedUpload> = None;
@@ -255,14 +254,12 @@ async fn upload_track(
         return Err(AppError::bad_request("必须指定至少一位参与艺人"));
     }
 
-    // 只在可见范围内查重，避免泄露他人私有专辑里的曲目信息。
-    // 同时比对 SHA-256 与旧 MD5，兼容尚未回填的历史数据。
+    // 在可见范围内按 SHA-256 查重。
     let clause = visible_track_clause("t", Some(&user));
     let existing = sqlx::query_as::<_, (i64, String)>(sqlx::AssertSqlSafe(format!(
-        "SELECT t.id, t.title FROM tracks t WHERE (t.file_md5 = ? OR t.file_sha256 = ?) AND {} LIMIT 1",
+        "SELECT t.id, t.title FROM tracks t WHERE t.file_sha256 = ? AND {} LIMIT 1",
         clause.sql
     )))
-    .bind(&upload.md5)
     .bind(&upload.sha256)
     .bind(clause.binds[0])
     .fetch_optional(&state.db)
@@ -290,7 +287,6 @@ async fn upload_track(
             title: track_title,
             audio_url: Some(upload.url.clone()),
             file_size: Some(upload.size as i64),
-            file_md5: Some(upload.md5.clone()),
             file_sha256: Some(upload.sha256.clone()),
             duration_sec: duration,
             order_index,
@@ -377,14 +373,13 @@ async fn apply_audio_replacement(
     upload: &SavedUpload,
     duration: Option<f64>,
 ) -> ApiResult<()> {
-    // 只在可见范围内查重，本曲自身不算冲突（允许重传同一文件）。
+    // 换源查重排除本曲自身。
     let clause = visible_track_clause("t", Some(user));
     let existing = sqlx::query_as::<_, (i64, String)>(sqlx::AssertSqlSafe(format!(
         "SELECT t.id, t.title FROM tracks t
-         WHERE (t.file_md5 = ? OR t.file_sha256 = ?) AND t.id <> ? AND {} LIMIT 1",
+         WHERE t.file_sha256 = ? AND t.id <> ? AND {} LIMIT 1",
         clause.sql
     )))
-    .bind(&upload.md5)
     .bind(&upload.sha256)
     .bind(track.id)
     .bind(clause.binds[0])
@@ -399,11 +394,10 @@ async fn apply_audio_replacement(
     let old_url = track.audio_url.clone();
     let mut tx = crate::sqlutil::begin_write(&state.db).await?;
     let write = sqlx::query(
-        "UPDATE tracks SET audio_url = ?, file_size = ?, file_md5 = ?, file_sha256 = ?, duration_sec = ?, updated_at = ? WHERE id = ?",
+        "UPDATE tracks SET audio_url = ?, file_size = ?, file_sha256 = ?, duration_sec = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&upload.url)
     .bind(upload.size as i64)
-    .bind(&upload.md5)
     .bind(&upload.sha256)
     .bind(duration)
     .bind(now_text())
@@ -420,7 +414,7 @@ async fn apply_audio_replacement(
     }
     tx.commit().await?;
 
-    // 外链与仍被其它歌曲引用的文件不动；媒体归属校验由 delete_media_file 负责。
+    // 外链与被其他歌曲引用的文件保留。
     if let Some(url) = old_url.as_ref() {
         let used = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM tracks WHERE audio_url = ?")
             .bind(url)
@@ -442,7 +436,6 @@ async fn replace_track_audio(
 ) -> ApiResult<crate::error::ApiOk<TrackWithAlbum>> {
     require_admin(&user)?;
     let (track, _) = visible_track(&state.db, track_id, Some(&user)).await?;
-    // 仅管理员与 root 可换源，不做频率与并发限制；仍保留磁盘水位、配额与文件校验。
     let room = state.upload_room().await?;
 
     let (upload, duration_raw) = parse_audio_form(&state, &user, multipart, room).await?;
@@ -498,9 +491,6 @@ pub(crate) struct TrackListQuery {
     pub album_id: Option<i64>,
     #[serde(default)]
     pub artist_id: Option<i64>,
-    /// 已弃用，请改用 `sha256`；v2 将移除。
-    #[serde(default)]
-    pub md5: Option<String>,
     #[serde(default)]
     pub sha256: Option<String>,
     #[serde(default)]
@@ -558,15 +548,6 @@ async fn query_tracks_relaxed(
     if let Some(artist_id) = query.artist_id {
         sql.push_str(" AND t2.id IN (SELECT track_id FROM track_artists WHERE artist_id = ?)");
         params.push(Param::Int(artist_id));
-    }
-    let fingerprint = query
-        .md5
-        .as_deref()
-        .map(|value| value.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if !fingerprint.is_empty() {
-        sql.push_str(" AND t2.file_md5 = ?");
-        params.push(Param::Text(fingerprint));
     }
     let sha256 = query
         .sha256
@@ -644,7 +625,6 @@ pub(crate) async fn query_tracks(
                 "fuzzy 搜索不支持 cursor 分页，请使用 page 分页",
             ));
         }
-        // 空结果就是空结果，不再退回默认列表。
         return query_tracks_relaxed(state, pagination, user, &query, field, &keyword).await;
     }
 
@@ -666,15 +646,6 @@ pub(crate) async fn query_tracks(
     if let Some(artist_id) = query.artist_id {
         sql.push_str(" AND t.id IN (SELECT track_id FROM track_artists WHERE artist_id = ?)");
         params.push(Param::Int(artist_id));
-    }
-    let fingerprint = query
-        .md5
-        .as_deref()
-        .map(|value| value.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if !fingerprint.is_empty() {
-        sql.push_str(" AND t.file_md5 = ?");
-        params.push(Param::Text(fingerprint));
     }
     let sha256 = query
         .sha256
@@ -774,8 +745,7 @@ async fn get_track(
     Ok(ok(track_with_album(&state, track.id).await?))
 }
 
-/// 把某首歌放到专辑内指定位置，并把整张专辑的顺序压实为 0..n-1。
-/// 先把其余歌曲排好再插入目标歌，避免逐条更新时踩到中间顺序。
+/// 把歌曲放到专辑指定位置，并将整张专辑顺序压实为 0..n-1。
 async fn place_track(
     exec: &mut sqlx::SqliteConnection,
     album_id: i64,
@@ -813,7 +783,7 @@ async fn update_track(
     require_admin(&user)?;
     let (track, album) = visible_track(&state.db, track_id, Some(&user)).await?;
 
-    // 先把所有字段校验完，再开事务，避免中途失败留下半成品。
+    // 校验全部字段后再开事务。
     let title = match payload.title.as_deref() {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -901,7 +871,7 @@ async fn update_track(
             .bind(track.id)
             .execute(&mut *tx)
             .await?;
-        // 原专辑移走一首后立即压实，避免留空洞。
+        // 移出后压实原专辑顺序。
         renumber_tracks(&mut tx, album.id).await?;
     }
     if album_changed || payload.order_index.is_some() {

@@ -3,7 +3,25 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，
 版本号使用 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.2.15] - 2026-12-25
+
+### Changed
+
+- 版本号改为测试期编号 `0.2.15`；README 标明项目处于测试阶段、API 随时可能变动、不做任何向后兼容适配。
+- API 版本策略调整为正式 1.x 前的单版本开发：所有接口增删改直接落在 `/api/v1`，不保留旧接口副本、
+  不做弃用缓冲；`X-API-Version` 协商机制保留，`/api/v2` 并行与弃用过渡推迟到首个 1.x 正式版之后。
+  同步更新 README、CONTRIBUTING、PR/Issue 模板与文档引用；`docs/api/15-版本与弃用策略.md` 重写并改名为
+  `docs/api/15-版本策略.md`。
+- 精简源码注释：去掉实现日记、历史原因与重复说明，只保留接口约束和不易看出的语义。
+- 删除 `docs/rust-and-repo-notes.md` 历史笔记，并清理 README / API 文档中关于已移除文档页面的说明。
+
+### Removed
+
+- 移除全部 MD5 客户端兼容：`?md5=` 查询参数、歌曲对象 `file_md5`、上传响应 `md5`、上传 / 查重 / 幂等 / 补算中的
+  MD5 计算与 `md-5` 依赖，以及 `tracks.file_md5`、`upload_idempotency.md5` 列（迁移 `0007_drop_md5.sql`）；
+  `--backfill-hashes` 改为只补算 SHA-256。
+- 移除 `Deprecation` / `Sunset` / `Link` 响应头与 6 个月弃用承诺，不保留弃用期缓冲。
+- 删除检查已移除文档路径返回 404 的残留测试、对应文档 404 说明与测试用例计数中的相关项。
 
 ### Security
 
@@ -41,7 +59,7 @@
 
 - API 版本化与弃用策略：所有响应带 `X-API-Version: v1`；请求可带 `X-API-Version`，不支持返回 `406`
   （`error=unsupported_api_version`）；使用已弃用的 `md5` 查询参数时返回 `Deprecation` / `Sunset` / `Link` 头；
-  破坏性变更只进入 `/api/v2`，提前至少 6 个月在 CHANGELOG 声明；新增 `docs/api/15-版本与弃用策略.md`。
+  破坏性变更只进入 `/api/v2`，提前至少 6 个月在 CHANGELOG 声明；新增 `docs/api/15-版本策略.md`。
 - 错误响应新增稳定机器可读错误码 `error` 与 `request_id`（与响应头 `X-Request-ID` 一致，也会写入日志）；
   细分错误码覆盖 `db_busy`、`db_pool_timeout`、`upload_busy`、`upload_rate_limited`、
   `storage_quota_exceeded`、`insufficient_storage`、`media_link_*` 等；新增 `docs/api/16-错误码字典.md`。

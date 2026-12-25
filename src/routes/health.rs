@@ -23,7 +23,7 @@ async fn health(
     State(state): State<AppState>,
     OptionalUser(user): OptionalUser,
 ) -> ApiResult<crate::error::ApiOk<Value>> {
-    // 版本与曲库规模只对已认证的管理员可见；--debug 不再向匿名/普通用户泄漏。
+    // 版本与曲库规模仅对管理员可见。
     let privileged = user.map(|value| value.is_admin()).unwrap_or(false);
     if !privileged {
         return Ok(ok(json!({ "status": "running" })));

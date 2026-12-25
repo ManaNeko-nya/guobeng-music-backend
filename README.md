@@ -17,6 +17,9 @@
 
 > **AI写作警告！讨厌AI的请及时退出！**
 
+> **测试阶段**：当前版本 `0.2.15`。项目仍在测试中，API 随时可能变动；服务端不做任何向后兼容适配，
+> 客户端必须跟随服务端同步更新。`/api/v1`、`/api/v2` 形式的版本缓冲只在正式版启用。
+
 个人音乐库的**后端服务**：一个可执行文件，一套 JSON API。
 
 它把「艺人 → 专辑 → 歌曲」三级结构、LRC 歌词、收藏列表、评论、播放历史与账户体系整理成一份清楚的
@@ -45,7 +48,7 @@ REST 契约。前端只需要面对 JSON 与静态媒体，不需要关心数据
 - 专辑公开 / 私有；私有专辑仅管理员可见，歌曲、歌词、评论、收藏、历史全部继承该规则
 - 内容（艺人 / 专辑 / 歌曲 / 歌词）的上传、新增、编辑、删除、换源与排序仅管理员可操作
 - 音频上传：单文件最大 1GB，支持 mp3 / flac / wav / m4a / aac / ogg / opus；
-  服务端计算 SHA-256 与 MD5（MD5 已弃用），`/files/upload?kind=audio`、专辑上传与换源都按双哈希查重，
+  服务端计算 SHA-256 并写入 `sha256`，`/files/upload?kind=audio`、专辑上传与换源都按 SHA-256 查重，
   重复返回 409 并告知已有歌曲 ID；通用上传支持 `Idempotency-Key` 幂等重试；
   上传频率（默认每 IP 每分钟 10 次）与并发（全局 2 个）限制**仅针对普通用户**，`admin` / `root` 豁免以便批量上传；
   支持媒体目录配额与磁盘最小可用空间水位（不足返回 507，对所有角色生效）
@@ -54,7 +57,7 @@ REST 契约。前端只需要面对 JSON 与静态媒体，不需要关心数据
 - 专属接口更换音源：歌曲 ID、歌词、评论、收藏与播放历史全部保留
 - 统一搜索 `/search`：跨歌曲 / 专辑 / 艺人，支持 `fuzzy` / `exact` / `contains`；
   模糊搜索按匹配率分层排序，标题优先，空命中就返回空列表；候选上限 `search_max_candidates` 可配置（默认 5000）
-- 列表接口支持 keyset 游标分页（响应 `next_cursor` + 请求 `cursor`），保留原 `page` / `page_size` 兼容
+- 列表接口支持 keyset 游标分页（响应 `next_cursor` + 请求 `cursor`），同时保留 `page` / `page_size` 分页
 
 **播放**
 
@@ -106,15 +109,15 @@ REST 契约。前端只需要面对 JSON 与静态媒体，不需要关心数据
 - `/health` 健康检查：始终公开，只返回运行状态；仅有效管理员令牌附带版本与曲库规模（`--debug` 不再向匿名/普通用户泄漏统计）
 - `/healthz` 极简探活：永久免鉴权，不读数据库、不解析令牌，适合 Docker HEALTHCHECK / K8s 探针
 - 数据库结构由 `migrations/` 版本化迁移管理，启动时自动执行未应用迁移（含清理 2.13.0 遗留的 `owner_id` 死列）
-- 接口文档以 Markdown 维护在 [`docs/api/`](docs/api/README.md)，按模块分篇；服务端不提供在线文档页面
-- API 版本化：所有响应带 `X-API-Version: v1`，请求可带 `X-API-Version`（不支持返回 406）；破坏性变更只进入
-  `/api/v2`，弃用能力通过 `Deprecation` / `Sunset` / `Link` 响应头与 CHANGELOG 提前至少 6 个月告知
-  （当前弃用项：`md5` 查询参数与 `file_md5` / `md5` 字段，改用 `sha256`）
+- 接口文档以 Markdown 维护在 [`docs/api/`](docs/api/README.md)，按模块分篇
+- API 版本：所有响应带 `X-API-Version: v1`，请求可带 `X-API-Version`（不支持的版本返回 406）。
+  正式 1.x 前处于测试阶段：API 的所有增删改都直接落在 `/api/v1`，不保留旧接口、不做任何向后兼容适配，
+  接口随时可能变化，客户端与文档需随服务端同步；首个 1.x 正式版后才启用 v1/v2 并行缓冲
 - 错误响应统一带稳定错误码 `error` 与 `request_id`（同时写入响应头 `X-Request-ID`），便于程序化判断与排障
 - 结构化日志：默认写 `data/server.log`；设置 `LOG_FORMAT=json` 后每行一个 JSON 对象，便于日志系统采集
 - 运行指标：后台按间隔把请求量、状态码分布、延迟直方图、数据库连接池、存储占用、上传量与密码哈希耗时写入
   `data/metrics.json`；**日志与指标只通过本地文件访问，不提供 `/metrics` 或任何 HTTP 接口**（隐私边界）
-- 维护命令：`--backfill-hashes` 为历史音频补算 SHA-256/MD5；`--export-backup <DIR>` 导出数据库一致性快照 +
+- 维护命令：`--backfill-hashes` 为历史音频补算 SHA-256；`--export-backup <DIR>` 导出数据库一致性快照 +
   媒体副本 + 带 SHA-256 校验和的 `manifest.json`；`--import-backup <DIR>` 校验后还原到空目录
 - 浏览器跨域默认拒绝，通过 `MUSIC_SERVER_CORS_ORIGINS` 配置白名单
 - 媒体资源一致性：管理员可通过 `/api/v1/media/orphans` 检测并清理无内容引用的媒体文件
@@ -191,7 +194,6 @@ docker run -d --name guobeng-music \
 - `disk_min_free_mb`：上传要求的最小磁盘可用空间 MB（0 关闭，默认 256）；`MUSIC_SERVER_DISK_MIN_FREE_MB` 优先
 - `metrics_interval_seconds`：`data/metrics.json` 写出间隔秒（0 关闭，默认 60，范围 0 或 5–3600）；
   `MUSIC_SERVER_METRICS_INTERVAL_SECONDS` 优先
-- 旧配置中遗留的 `allow_user_audio_upload`、`admin_only_create` 已不再生效，程序只忽略它们，不会删除配置文件里的既有键
 - 两个开关热加载，修改后约 1 秒内生效；其余配置项仅在启动时读取，改完需要重启
 - `host` 只接受 IPv4 地址，`host_ipv6` 只接受 IPv6 地址；任一为空字符串可关闭对应地址族，但不能同时为空
 
@@ -214,7 +216,7 @@ docker run -d --name guobeng-music \
 ```
 
 错误响应额外带稳定错误码 `error` 与 `request_id`；所有响应带 `X-API-Version: v1`。完整约定见
-[`docs/api/`](docs/api/README.md)（含错误码字典与版本/弃用策略）。
+[`docs/api/`](docs/api/README.md)（含错误码字典与版本策略）。
 
 root 初始密码直接读取 `cat data/root_password.txt`（纯密码；说明见 `data/root_password.notice.txt`）。登录获取令牌：
 

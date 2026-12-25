@@ -191,8 +191,7 @@ pub fn create_access_token(user_uuid: &str, secret: &str, ttl: i64) -> (String, 
     (token, ttl)
 }
 
-/// 先用主密钥验签；传入旧密钥列表时同时接受轮换过渡期内的旧令牌。
-/// 带 `kid` 的令牌优先用匹配密钥，未带 `kid` 的旧令牌逐个尝试。
+/// 按 `kid` 选密钥验签；旧密钥仅用于轮换过渡期内的令牌。
 pub fn decode_access_token(token: &str, primary: &str, previous: &[String]) -> Option<Claims> {
     let header = decode_header(token)
         .map_err(|err| tracing::debug!("JWT 头部解析失败：{err}"))
@@ -260,8 +259,7 @@ pub fn hex(raw: &[u8]) -> String {
 
 // ------------------------------ 登录限流 ------------------------------
 
-/// 限流状态存 SQLite（`rate_limit_failures` / `rate_limit_locks`）：
-/// 进程重启不再清零，多实例共享同一数据库时也共享失败计数与锁定状态。
+/// 限流状态持久化到 SQLite，重启后不清零，多实例共享。
 pub struct LoginRateLimiter {
     db: SqlitePool,
     max_attempts: usize,
@@ -364,8 +362,7 @@ impl LoginRateLimiter {
     }
 }
 
-/// 按 IP 的上传频率限制（滑动窗口，状态存 SQLite `upload_rate_events`）。
-/// `max_per_minute = 0` 表示关闭限流。
+/// 按 IP 的滑动窗口上传限流（SQLite `upload_rate_events`）；`max_per_minute = 0` 关闭。
 pub struct UploadThrottle {
     db: SqlitePool,
     max_per_minute: usize,

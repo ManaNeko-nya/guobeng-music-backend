@@ -650,7 +650,7 @@ async fn update_favorite(
     let favorite = find_favorite(&state, user.id, track_id)
         .await?
         .ok_or_else(|| AppError::not_found("尚未收藏该歌曲"))?;
-    // 私有专辑中的歌曲对非所有者表现为不存在
+    // 私有专辑中的歌曲对无权查看者返回不存在
     if visible_track(&state.db, track_id, Some(&user)).await.is_err() {
         return Err(AppError::not_found("尚未收藏该歌曲"));
     }
