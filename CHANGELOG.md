@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+
+- 收紧媒体地址校验并集中到 `media.rs` 单份实现：站内地址必须是合法 `/media/...` 路径（拒绝非 `/media/`、`//host`、
+  `..`/空段/冒号、反斜杠、查询串/片段、空白与控制字符）；外链必须能被 URL 解析为带主机的 `http`/`https`。
+  `audio_url`、`cover_url`、`avatar_url` 共用同一规则，外链判定同时供音频链接与哈希补算复用。
+
+### Fixed
+
+- `PATCH /api/v1/tracks/{id}` 新增 `audio_url`：与创建接口一致地支持 `/...` 站内地址、外部 `http(s)://`
+  地址及显式 `null` / 空串清空。地址变化时清空 `file_size`、`file_sha256` 与 `duration_sec`
+  （同次传入时长则采用新值），提交成功后清理不再被引用的旧本地音频；传相同地址不改动元数据。
+
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，
 版本号使用 [语义化版本](https://semver.org/lang/zh-CN/)。
 

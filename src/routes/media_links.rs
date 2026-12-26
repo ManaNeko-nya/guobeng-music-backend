@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ok, ApiOk, ApiResult, AppError};
 use crate::extract::{ApiJson, ApiPath, OptionalUser};
 use crate::media::{
-    sign_media_url, AUDIO_LINK_DEFAULT_SECONDS, AUDIO_LINK_EXTRA_SECONDS, IMAGE_LINK_TTL_SECONDS,
+    is_external_media_url, is_internal_media_url, sign_media_url, AUDIO_LINK_DEFAULT_SECONDS,
+    AUDIO_LINK_EXTRA_SECONDS, IMAGE_LINK_TTL_SECONDS,
 };
 use crate::services::{visible_media_path, visible_track};
 use crate::state::AppState;
@@ -38,7 +39,7 @@ async fn track_audio_link(
         return Err(AppError::not_found("音频不存在"));
     };
     let duration_sec = track.duration_sec;
-    if audio_url.starts_with("http://") || audio_url.starts_with("https://") {
+    if is_external_media_url(&audio_url) {
         return Ok(ok(MediaLinkOut { url: audio_url, expires_in: 0 }));
     }
     let ttl = match duration_sec {
@@ -58,11 +59,7 @@ async fn media_link(
     ApiJson(payload): ApiJson<MediaLinkRequest>,
 ) -> ApiResult<ApiOk<MediaLinkOut>> {
     let path = payload.path.trim();
-    if !path.starts_with("/media/")
-        || path.contains("..")
-        || path.contains('?')
-        || path.contains('#')
-    {
+    if !is_internal_media_url(path) {
         return Err(AppError::validation("body.path", "不是合法的媒体路径"));
     }
     if !visible_media_path(&state.db, path, user.as_ref()).await? {

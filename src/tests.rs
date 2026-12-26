@@ -356,6 +356,162 @@ async fn user_cannot_manage_content_admin_can() {
 }
 
 #[tokio::test]
+async fn track_audio_url_can_be_updated_or_cleared() {
+    let ctx = TestContext::new(true).await;
+    let app = ctx.app();
+    let (status, reg) = register_user(&app, "urladmin").await;
+    assert_eq!(status, StatusCode::OK, "{reg}");
+    let token = token_of(&reg);
+    sqlx::query("UPDATE users SET role = 'admin' WHERE username = 'urladmin'")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+    let now = crate::timeutil::now_text();
+    let artist_id: i64 = sqlx::query_scalar(
+        "INSERT INTO artists (name, created_at, updated_at) VALUES ('URL Artist', ?, ?) RETURNING id",
+    )
+    .bind(&now)
+    .bind(&now)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let album_id: i64 = sqlx::query_scalar(
+        "INSERT INTO albums (artist_id, title, created_at, updated_at)
+         VALUES (?, 'URL Album', ?, ?) RETURNING id",
+    )
+    .bind(artist_id)
+    .bind(&now)
+    .bind(&now)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+
+    let old_audio = ctx.settings.media_dir.join("audio").join("old.mp3");
+    std::fs::write(&old_audio, b"old-audio").unwrap();
+    let (status, created) = request_json(
+        &app,
+        "POST",
+        &format!("/api/v1/albums/{album_id}/tracks"),
+        Some(&token),
+        Some(json!({
+            "title": "URL Track",
+            "audio_url": "/media/audio/old.mp3",
+            "duration_sec": 12.0,
+            "artist_ids": [artist_id],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let track_id = created["data"]["id"].as_i64().unwrap();
+    assert_eq!(created["data"]["audio_url"], "/media/audio/old.mp3");
+    sqlx::query("UPDATE tracks SET file_size = 123, file_sha256 = 'abc' WHERE id = ?")
+        .bind(track_id)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+    let (status, updated) = request_json(
+        &app,
+        "PATCH",
+        &format!("/api/v1/tracks/{track_id}"),
+        Some(&token),
+        Some(json!({ "audio_url": "https://example.com/new.mp3" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["data"]["audio_url"], "https://example.com/new.mp3");
+    assert!(updated["data"]["duration_sec"].is_null());
+    assert!(updated["data"]["file_size"].is_null());
+    assert!(updated["data"]["file_sha256"].is_null());
+    assert!(!old_audio.exists(), "old local audio should be removed");
+
+    sqlx::query("UPDATE tracks SET file_size = 456 WHERE id = ?")
+        .bind(track_id)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let (status, same) = request_json(
+        &app,
+        "PATCH",
+        &format!("/api/v1/tracks/{track_id}"),
+        Some(&token),
+        Some(json!({ "audio_url": "https://example.com/new.mp3" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{same}");
+    assert_eq!(same["data"]["file_size"], 456);
+
+    for bad_url in [
+        "ftp://example.com/x.mp3",
+        "javascript:alert(1)",
+        "//evil.example/x.mp3",
+        "/other/x.mp3",
+        "/media/../secret.key",
+        "/media/covers/../../secret.key",
+        "https://",
+        "https://example.com/a b.mp3",
+        "https://example.com/a\tm.mp3",
+    ] {
+        let (status, bad) = request_json(
+            &app,
+            "PATCH",
+            &format!("/api/v1/tracks/{track_id}"),
+            Some(&token),
+            Some(json!({ "audio_url": bad_url })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad_url}: {bad}");
+        assert_eq!(bad["data"]["errors"][0]["field"], "body.audio_url");
+    }
+
+    let (status, cleared) = request_json(
+        &app,
+        "PATCH",
+        &format!("/api/v1/tracks/{track_id}"),
+        Some(&token),
+        Some(json!({ "audio_url": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert!(cleared["data"]["audio_url"].is_null());
+
+    let (status, set_again) = request_json(
+        &app,
+        "PATCH",
+        &format!("/api/v1/tracks/{track_id}"),
+        Some(&token),
+        Some(json!({ "audio_url": "http://example.com/a.mp3", "duration_sec": 9.5 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{set_again}");
+    assert_eq!(set_again["data"]["audio_url"], "http://example.com/a.mp3");
+    assert_eq!(set_again["data"]["duration_sec"], 9.5);
+
+    let (status, query) = request_json(
+        &app,
+        "PATCH",
+        &format!("/api/v1/tracks/{track_id}"),
+        Some(&token),
+        Some(json!({ "audio_url": "https://example.com/a.mp3?token=1&v=2" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{query}");
+    assert_eq!(query["data"]["audio_url"], "https://example.com/a.mp3?token=1&v=2");
+
+    let (status, empty) = request_json(
+        &app,
+        "PATCH",
+        &format!("/api/v1/tracks/{track_id}"),
+        Some(&token),
+        Some(json!({ "audio_url": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert!(empty["data"]["audio_url"].is_null());
+}
+
+#[tokio::test]
 async fn media_range_and_path_traversal() {
     let ctx = TestContext::new(true).await;
     let app = ctx.app();

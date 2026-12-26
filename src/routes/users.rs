@@ -11,10 +11,10 @@ use crate::cursor::{self, Cursor, CursorKey, Direction};
 use crate::dto::{Page, UserAdminOut, UserPrivate, UserPublic};
 use crate::error::{ok, ApiResult, AppError};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, ClientInfo, CurrentUser, Pagination};
-use crate::media::delete_media_file;
+use crate::media::{delete_media_file, validate_media_url};
 use crate::models::UserRow;
 use crate::payload::{
-    validate_media_url, PasswordChangeRequest, ProfileUpdateRequest, UserRoleUpdate,
+    PasswordChangeRequest, ProfileUpdateRequest, UserRoleUpdate,
 };
 use crate::security::{
     hash_password_guarded, validate_password_strength, verify_password_guarded,

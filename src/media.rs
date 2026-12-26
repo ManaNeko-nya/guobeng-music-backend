@@ -23,6 +23,58 @@ pub const KIND_COVER: &str = "cover";
 pub const KIND_AVATAR: &str = "avatar";
 pub const KIND_AUDIO: &str = "audio";
 
+pub const MEDIA_URL_PREFIX: &str = "/media/";
+const MAX_MEDIA_URL_CHARS: usize = 512;
+
+/// 站内媒体路径：`/media/...` 且各段合法（无穿越、查询串、反斜杠、控制字符）。
+pub fn is_internal_media_url(value: &str) -> bool {
+    if !value.starts_with(MEDIA_URL_PREFIX) {
+        return false;
+    }
+    if value
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+        || value.contains(['\\', '?', '#'])
+    {
+        return false;
+    }
+    value
+        .split('/')
+        .skip(1)
+        .all(|part| !part.is_empty() && part != "." && part != ".." && !part.contains(':'))
+}
+
+/// 合法外链：http/https 且带主机。
+pub fn is_external_media_url(value: &str) -> bool {
+    matches!(
+        url::Url::parse(value),
+        Ok(parsed)
+            if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+    )
+}
+
+/// 封面 / 头像 / 音频地址：仅接受 `/media/...` 站内路径或 http(s) 外链。
+pub fn validate_media_url(field: &str, value: &str) -> Result<Option<String>, AppError> {
+    let text = value.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if text.chars().count() > MAX_MEDIA_URL_CHARS {
+        return Err(AppError::validation(field, "长度不能超过 512 个字符"));
+    }
+    if text.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(AppError::validation(field, "地址不能包含空白或控制字符"));
+    }
+    if is_internal_media_url(text) || is_external_media_url(text) {
+        Ok(Some(text.to_string()))
+    } else {
+        Err(AppError::validation(
+            field,
+            "地址必须是 /media/... 站内路径或有效的 http(s):// 外链",
+        ))
+    }
+}
+
 pub struct SavedUpload {
     pub url: String,
     pub filename: String,
@@ -257,7 +309,7 @@ pub async fn backfill_track_hashes(
             summary.skipped_external += 1;
             continue;
         };
-        if url.starts_with("http://") || url.starts_with("https://") {
+        if is_external_media_url(url) {
             summary.skipped_external += 1;
             continue;
         }
@@ -640,7 +692,7 @@ fn media_mac(path: &str, exp: i64, secret: &str) -> Option<HmacSha256> {
 
 /// 生成带 `exp` / `sig` 的相对媒体 URL，签名绑定路径与过期时间。
 pub fn sign_media_url(path: &str, ttl_seconds: i64, secret: &str) -> Option<(String, i64)> {
-    if !path.starts_with("/media/") || path.contains('?') || path.contains('#') {
+    if !is_internal_media_url(path) {
         return None;
     }
     let ttl = ttl_seconds.max(1);

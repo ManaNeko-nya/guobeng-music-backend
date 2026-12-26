@@ -97,21 +97,6 @@ pub fn ensure_length(
     Ok(())
 }
 
-/// 封面/头像/音频地址只接受站内路径或 http(s) 外链。
-pub fn validate_media_url(field: &str, value: &str) -> Result<Option<String>, AppError> {
-    let text = value.trim();
-    if text.is_empty() {
-        return Ok(None);
-    }
-    if !(text.starts_with('/') || text.starts_with("http://") || text.starts_with("https://")) {
-        return Err(AppError::validation(field, "地址必须以 / 或 http(s):// 开头"));
-    }
-    if char_len(text) > 512 {
-        return Err(AppError::validation(field, "长度不能超过 512 个字符"));
-    }
-    Ok(Some(text.to_string()))
-}
-
 pub fn parse_release_date(field: &str, raw: &str) -> Result<Option<String>, AppError> {
     let text = raw.trim();
     if text.is_empty() {
@@ -299,6 +284,9 @@ pub struct TrackCreate {
 pub struct TrackUpdate {
     #[serde(default)]
     pub title: Option<String>,
+    /// 音频地址（`/...` 或 `http(s)://...`）；显式 null 或空串表示清空。
+    #[serde(default, deserialize_with = "double_option")]
+    pub audio_url: Option<Option<String>>,
     /// 参与艺人，顺序即展示顺序；至少一位。传了才重建关联。
     #[serde(default)]
     pub artist_ids: Option<Vec<i64>>,

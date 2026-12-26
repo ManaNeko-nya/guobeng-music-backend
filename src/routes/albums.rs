@@ -15,10 +15,10 @@ use crate::extract::{
     ApiJson, ApiPath, ApiQuery, ClientInfo, CurrentUser, OptionalUser, Pagination,
 };
 use crate::hydrate;
-use crate::media::delete_media_file;
+use crate::media::{delete_media_file, validate_media_url};
 use crate::models::AlbumRow;
 use crate::payload::{
-    normalize_tags, parse_release_date, validate_media_url, AlbumCreate, AlbumUpdate,
+    normalize_tags, parse_release_date, AlbumCreate, AlbumUpdate,
 };
 use crate::repo::{list_tracks, ALBUM_SELECT};
 use crate::services::{

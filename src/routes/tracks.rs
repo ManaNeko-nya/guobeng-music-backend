@@ -18,10 +18,10 @@ use crate::extract::{
 };
 use crate::hydrate;
 use crate::lyrics::normalize_lrc;
-use crate::media::{delete_media_file, register_upload, save_field, SavedUpload};
+use crate::media::{delete_media_file, register_upload, save_field, validate_media_url, SavedUpload};
 use crate::models::{TrackRow, UserRow};
 use crate::payload::{
-    normalize_tags, validate_media_url, LyricsUpdate, TagsInput, TrackCreate, TrackReorderRequest,
+    normalize_tags, LyricsUpdate, TagsInput, TrackCreate, TrackReorderRequest,
     TrackUpdate,
 };
 use crate::repo::{list_tracks, renumber_tracks, TRACK_SELECT};
@@ -827,6 +827,13 @@ async fn update_track(
         }
     };
 
+    let audio_url = match payload.audio_url.as_ref() {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => Some(validate_media_url("body.audio_url", raw)?),
+    };
+    let audio_changed = matches!(&audio_url, Some(next) if next != &track.audio_url);
+
     // 显式 null 或空数组都会清空标签。
     let tags = payload
         .tags
@@ -856,7 +863,19 @@ async fn update_track(
             .execute(&mut *tx)
             .await?;
     }
-    if let Some(value) = &duration {
+    if audio_changed {
+        let next_url = audio_url.clone().flatten();
+        let next_duration = duration.unwrap_or(None);
+        sqlx::query(
+            "UPDATE tracks SET audio_url = ?, file_size = NULL, file_sha256 = NULL, duration_sec = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(next_url)
+        .bind(next_duration)
+        .bind(&now)
+        .bind(track.id)
+        .execute(&mut *tx)
+        .await?;
+    } else if let Some(value) = &duration {
         sqlx::query("UPDATE tracks SET duration_sec = ?, updated_at = ? WHERE id = ?")
             .bind(*value)
             .bind(&now)
@@ -903,6 +922,12 @@ async fn update_track(
         set_track_tags(&mut tx, track.id, tags).await?;
     }
     tx.commit().await?;
+
+    if audio_changed {
+        if let Some(old_url) = track.audio_url.as_ref() {
+            delete_media_file(&state.settings, &state.db, Some(old_url), &user, false).await;
+        }
+    }
 
     tracing::info!(
         "修改歌曲 track={} album={} by={}",
