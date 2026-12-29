@@ -387,8 +387,8 @@ async fn track_audio_url_can_be_updated_or_cleared() {
     .await
     .unwrap();
 
-    let old_audio = ctx.settings.media_dir.join("audio").join("old.mp3");
-    std::fs::write(&old_audio, b"old-audio").unwrap();
+    let old_audio = ctx.settings.media_dir.join("audio").join("old.wav");
+    std::fs::write(&old_audio, wav_bytes(2.0)).unwrap();
     let (status, created) = request_json(
         &app,
         "POST",
@@ -396,7 +396,7 @@ async fn track_audio_url_can_be_updated_or_cleared() {
         Some(&token),
         Some(json!({
             "title": "URL Track",
-            "audio_url": "/media/audio/old.mp3",
+            "audio_url": "/media/audio/old.wav",
             "duration_sec": 12.0,
             "artist_ids": [artist_id],
         })),
@@ -404,7 +404,8 @@ async fn track_audio_url_can_be_updated_or_cleared() {
     .await;
     assert_eq!(status, StatusCode::OK, "{created}");
     let track_id = created["data"]["id"].as_i64().unwrap();
-    assert_eq!(created["data"]["audio_url"], "/media/audio/old.mp3");
+    assert_eq!(created["data"]["audio_url"], "/media/audio/old.wav");
+    assert_eq!(created["data"]["duration_sec"], 2.0);
     sqlx::query("UPDATE tracks SET file_size = 123, file_sha256 = 'abc' WHERE id = ?")
         .bind(track_id)
         .execute(&ctx.pool)
@@ -486,7 +487,7 @@ async fn track_audio_url_can_be_updated_or_cleared() {
     .await;
     assert_eq!(status, StatusCode::OK, "{set_again}");
     assert_eq!(set_again["data"]["audio_url"], "http://example.com/a.mp3");
-    assert_eq!(set_again["data"]["duration_sec"], 9.5);
+    assert!(set_again["data"]["duration_sec"].is_null());
 
     let (status, query) = request_json(
         &app,
@@ -509,6 +510,123 @@ async fn track_audio_url_can_be_updated_or_cleared() {
     .await;
     assert_eq!(status, StatusCode::OK, "{empty}");
     assert!(empty["data"]["audio_url"].is_null());
+    assert!(empty["data"]["duration_sec"].is_null());
+
+    let local_audio = ctx.settings.media_dir.join("audio").join("patched.wav");
+    std::fs::write(&local_audio, wav_bytes(3.0)).unwrap();
+    let (status, local) = request_json(
+        &app,
+        "PATCH",
+        &format!("/api/v1/tracks/{track_id}"),
+        Some(&token),
+        Some(json!({ "audio_url": "/media/audio/patched.wav", "duration_sec": 0.5 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{local}");
+    assert_eq!(local["data"]["audio_url"], "/media/audio/patched.wav");
+    assert_eq!(local["data"]["duration_sec"], 3.0);
+}
+
+#[tokio::test]
+async fn audio_upload_duration_is_parsed_server_side() {
+    let ctx = TestContext::new(true).await;
+    let app = ctx.app();
+    let (status, reg) = register_user(&app, "audioup").await;
+    assert_eq!(status, StatusCode::OK, "{reg}");
+    let token = token_of(&reg);
+    sqlx::query("UPDATE users SET role = 'admin' WHERE username = 'audioup'")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+    let now = crate::timeutil::now_text();
+    let artist_id: i64 = sqlx::query_scalar(
+        "INSERT INTO artists (name, created_at, updated_at) VALUES ('Audio Artist', ?, ?) RETURNING id",
+    )
+    .bind(&now)
+    .bind(&now)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let album_id: i64 = sqlx::query_scalar(
+        "INSERT INTO albums (artist_id, title, created_at, updated_at)
+         VALUES (?, 'Audio Album', ?, ?) RETURNING id",
+    )
+    .bind(artist_id)
+    .bind(&now)
+    .bind(&now)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+
+    let boundary = "AUDIOBOUNDARY";
+    let mut body = Vec::new();
+    multipart_field(&mut body, boundary, "file", Some("song.wav"), &wav_bytes(2.0));
+    multipart_field(&mut body, boundary, "title", None, b"Uploaded");
+    multipart_field(&mut body, boundary, "artist_ids", None, artist_id.to_string().as_bytes());
+    // 客户端伪造的时长必须被忽略。
+    multipart_field(&mut body, boundary, "duration_sec", None, b"999");
+    let body = finish_multipart(body, boundary);
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/albums/{album_id}/tracks/upload"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    let (status, _, bytes) = send(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    let created: Value = serde_json::from_slice(&bytes).unwrap();
+    let track_id = created["data"]["id"].as_i64().unwrap();
+    assert_eq!(created["data"]["duration_sec"], 2.0);
+
+    let mut body = Vec::new();
+    multipart_field(&mut body, boundary, "file", Some("new.wav"), &wav_bytes(4.0));
+    multipart_field(&mut body, boundary, "duration_sec", None, b"0.01");
+    let body = finish_multipart(body, boundary);
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/tracks/{track_id}/audio"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    let (status, _, bytes) = send(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    let replaced: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(replaced["data"]["duration_sec"], 4.0);
+    assert_eq!(replaced["data"]["title"], "Uploaded");
+
+    // 文件头合法但无法解析时长的音频应被拒绝。
+    let mut bad = b"RIFF\x24\x00\x00\x00WAVE".to_vec();
+    bad.resize(64, 0);
+    let mut body = Vec::new();
+    multipart_field(&mut body, boundary, "file", Some("bad.wav"), &bad);
+    multipart_field(&mut body, boundary, "artist_ids", None, artist_id.to_string().as_bytes());
+    let body = finish_multipart(body, boundary);
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/albums/{album_id}/tracks/upload"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    let (status, _, bytes) = send(&app, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&bytes));
+    let error: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        error["message"].as_str().unwrap_or_default().contains("无法解析音频时长"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -909,6 +1027,49 @@ async fn upload_avatar(
 
 fn hex64(value: &str) -> bool {
     value.len() == 64 && value.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+fn wav_bytes(seconds: f64) -> Vec<u8> {
+    let sample_rate = 8000u32;
+    let byte_rate = sample_rate;
+    let data_len = (seconds * byte_rate as f64) as u32;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.resize(out.len() + data_len as usize, 0x80);
+    out
+}
+
+fn multipart_field(body: &mut Vec<u8>, boundary: &str, name: &str, filename: Option<&str>, value: &[u8]) {
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    match filename {
+        Some(filename) => body.extend_from_slice(
+            format!(
+                "Content-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        ),
+        None => body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+        ),
+    }
+    body.extend_from_slice(value);
+    body.extend_from_slice(b"\r\n");
+}
+
+fn finish_multipart(mut body: Vec<u8>, boundary: &str) -> Vec<u8> {
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
 }
 
 #[tokio::test]

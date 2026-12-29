@@ -4,6 +4,13 @@
 
 ### Security
 
+- 歌曲时长改为服务端解析：音频上传（`/albums/{id}/tracks/upload`、`/tracks/{id}/audio`、
+  `/files/upload?kind=audio`）保存后由服务端读取容器 / 帧头计算真实时长并写入 `Track.duration_sec`，
+  无法解析的音频文件直接拒绝并删除刚落盘的文件；新增 `src/audio.rs` 纯 Rust 解析
+  `wav` / `flac` / `ogg` / `opus` / `mp3` / `m4a` / `aac`。
+  移除客户端可设置 `duration_sec` 的全部入口：`POST /albums/{id}/tracks`、`PATCH /tracks/{id}`、
+  两个 multipart 上传接口与播放历史对 `Track.duration_sec` 的补写；`PATCH` 把 `audio_url` 指向站内
+  音频时同样现场解析，外部 `http(s)` 外链时长保持为空。
 - 收紧媒体地址校验并集中到 `media.rs` 单份实现：站内地址必须是合法 `/media/...` 路径（拒绝非 `/media/`、`//host`、
   `..`/空段/冒号、反斜杠、查询串/片段、空白与控制字符）；外链必须能被 URL 解析为带主机的 `http`/`https`。
   `audio_url`、`cover_url`、`avatar_url` 共用同一规则，外链判定同时供音频链接与哈希补算复用。
@@ -11,8 +18,8 @@
 ### Fixed
 
 - `PATCH /api/v1/tracks/{id}` 新增 `audio_url`：与创建接口一致地支持 `/...` 站内地址、外部 `http(s)://`
-  地址及显式 `null` / 空串清空。地址变化时清空 `file_size`、`file_sha256` 与 `duration_sec`
-  （同次传入时长则采用新值），提交成功后清理不再被引用的旧本地音频；传相同地址不改动元数据。
+  地址及显式 `null` / 空串清空。地址变化时清空 `file_size`、`file_sha256` 并重算 `duration_sec`
+  （站内音频由服务端解析，外链为空），提交成功后清理不再被引用的旧本地音频；传相同地址不改动元数据。
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，
 版本号使用 [语义化版本](https://semver.org/lang/zh-CN/)。

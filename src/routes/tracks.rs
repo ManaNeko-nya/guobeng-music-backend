@@ -73,6 +73,23 @@ async fn track_with_album(state: &AppState, track_id: i64) -> ApiResult<TrackWit
         .ok_or_else(|| AppError::not_found("歌曲不存在"))
 }
 
+/// 站内音频按服务端解析结果得到时长；外链不下载、不解析，时长留空。
+async fn audio_url_duration(
+    settings: &crate::settings::Settings,
+    field: &str,
+    url: &str,
+) -> ApiResult<Option<f64>> {
+    if crate::media::is_external_media_url(url) {
+        return Ok(None);
+    }
+    let path = crate::media::resolve_media_path(settings, url)
+        .ok_or_else(|| AppError::validation(field, "不是有效的站内媒体路径"))?;
+    crate::audio::probe_audio_duration(&path)
+        .await
+        .map(Some)
+        .map_err(|err| AppError::validation(field, format!("无法解析音频时长：{err}")))
+}
+
 // ------------------------- 专辑下的歌曲集合 -------------------------
 
 async fn list_album_tracks(
@@ -103,11 +120,6 @@ async fn add_track(
     if payload.title.chars().count() > 255 {
         return Err(AppError::validation("body.title", "长度不能超过 255 个字符"));
     }
-    if let Some(duration) = payload.duration_sec {
-        if duration < 0.0 {
-            return Err(AppError::validation("body.duration_sec", "必须大于等于 0"));
-        }
-    }
     if let Some(order) = payload.order_index {
         if order < 0 {
             return Err(AppError::validation("body.order_index", "必须大于等于 0"));
@@ -115,6 +127,10 @@ async fn add_track(
     }
     let audio_url = match payload.audio_url.as_deref() {
         Some(value) => validate_media_url("body.audio_url", value)?,
+        None => None,
+    };
+    let duration_sec = match audio_url.as_deref() {
+        Some(url) => audio_url_duration(&state.settings, "body.audio_url", url).await?,
         None => None,
     };
 
@@ -127,7 +143,7 @@ async fn add_track(
             audio_url,
             file_size: None,
             file_sha256: None,
-            duration_sec: payload.duration_sec,
+            duration_sec,
             order_index: payload.order_index,
             artist_ids: payload.artist_ids.clone(),
             tags: normalize_tags(payload.tags.as_ref()),
@@ -145,21 +161,6 @@ fn parse_form_int(value: &str) -> ApiResult<i64> {
         .trim()
         .parse::<i64>()
         .map_err(|_| AppError::validation("body.artist_ids", "必须是整数"))
-}
-
-/// 表单里的时长字段：空串视为不传；非法值给出 422 字段错误。
-fn parse_form_duration(value: &str) -> ApiResult<Option<f64>> {
-    let text = value.trim();
-    if text.is_empty() {
-        return Ok(None);
-    }
-    let secs = text
-        .parse::<f64>()
-        .map_err(|_| AppError::validation("body.duration_sec", "必须是数字"))?;
-    if !secs.is_finite() || secs < 0.0 {
-        return Err(AppError::validation("body.duration_sec", "必须大于等于 0"));
-    }
-    Ok(Some(secs))
 }
 
 fn parse_form_artist_ids(value: &str) -> ApiResult<Vec<i64>> {
@@ -187,7 +188,6 @@ async fn upload_track(
 
     let mut saved: Option<SavedUpload> = None;
     let mut title: Option<String> = None;
-    let mut duration: Option<f64> = None;
     let mut order_index: Option<i64> = None;
     let mut artist_ids: Vec<i64> = Vec::new();
     let mut tags: Vec<String> = Vec::new();
@@ -209,12 +209,6 @@ async fn upload_track(
                     let value = field_text_limited(&mut field, "title").await?;
                     if !value.trim().is_empty() {
                         title = Some(value);
-                    }
-                }
-                "duration_sec" => {
-                    let value = field_text_limited(&mut field, "duration_sec").await?;
-                    if let Some(secs) = parse_form_duration(&value)? {
-                        duration = Some(secs);
                     }
                 }
                 "order_index" => {
@@ -288,7 +282,7 @@ async fn upload_track(
             audio_url: Some(upload.url.clone()),
             file_size: Some(upload.size as i64),
             file_sha256: Some(upload.sha256.clone()),
-            duration_sec: duration,
+            duration_sec: upload.duration_sec,
             order_index,
             artist_ids,
             tags,
@@ -322,15 +316,14 @@ async fn upload_track(
     Ok(ok(track_out(&state, track_id).await?))
 }
 
-/// 读取换源表单；中途失败时删掉本次刚落盘的文件。
+/// 读取换源表单；中途失败时删掉本次刚落盘的文件。时长由上传文件服务端解析。
 async fn parse_audio_form(
     state: &AppState,
     user: &UserRow,
     mut multipart: axum::extract::Multipart,
     remaining_quota: Option<u64>,
-) -> ApiResult<(SavedUpload, Option<String>)> {
+) -> ApiResult<SavedUpload> {
     let mut saved: Option<SavedUpload> = None;
-    let mut duration_raw: Option<String> = None;
 
     let parsed: ApiResult<()> = async {
         loop {
@@ -341,15 +334,8 @@ async fn parse_audio_form(
             else {
                 break;
             };
-            let name = field.name().unwrap_or_default().to_string();
-            match name.as_str() {
-                "file" if saved.is_none() => {
-                    saved = Some(save_field(&mut field, "audio", &state.settings, remaining_quota).await?);
-                }
-                "duration_sec" => {
-                    duration_raw = Some(field_text_limited(&mut field, "duration_sec").await?);
-                }
-                _ => {}
+            if field.name() == Some("file") && saved.is_none() {
+                saved = Some(save_field(&mut field, "audio", &state.settings, remaining_quota).await?);
             }
         }
         Ok(())
@@ -361,8 +347,7 @@ async fn parse_audio_form(
         }
         return Err(err);
     }
-    let upload = saved.ok_or_else(|| AppError::bad_request("缺少上传文件"))?;
-    Ok((upload, duration_raw))
+    saved.ok_or_else(|| AppError::bad_request("缺少上传文件"))
 }
 
 /// 事务内换掉音频字段并登记新文件；提交成功后清理不再被引用的旧文件。
@@ -371,7 +356,6 @@ async fn apply_audio_replacement(
     user: &UserRow,
     track: &TrackRow,
     upload: &SavedUpload,
-    duration: Option<f64>,
 ) -> ApiResult<()> {
     // 换源查重排除本曲自身。
     let clause = visible_track_clause("t", Some(user));
@@ -399,7 +383,7 @@ async fn apply_audio_replacement(
     .bind(&upload.url)
     .bind(upload.size as i64)
     .bind(&upload.sha256)
-    .bind(duration)
+    .bind(upload.duration_sec)
     .bind(now_text())
     .bind(track.id)
     .execute(&mut *tx)
@@ -438,11 +422,8 @@ async fn replace_track_audio(
     let (track, _) = visible_track(&state.db, track_id, Some(&user)).await?;
     let room = state.upload_room().await?;
 
-    let (upload, duration_raw) = parse_audio_form(&state, &user, multipart, room).await?;
-    let outcome = match parse_form_duration(duration_raw.as_deref().unwrap_or_default()) {
-        Ok(duration) => apply_audio_replacement(&state, &user, &track, &upload, duration).await,
-        Err(err) => Err(err),
-    };
+    let upload = parse_audio_form(&state, &user, multipart, room).await?;
+    let outcome = apply_audio_replacement(&state, &user, &track, &upload).await;
     if let Err(err) = outcome {
         delete_media_file(&state.settings, &state.db, Some(&upload.url), &user, true).await;
         return Err(err);
@@ -815,24 +796,20 @@ async fn update_track(
         }
     }
 
-    let duration = match payload.duration_sec {
-        None => None,
-        Some(value) => {
-            if let Some(secs) = value {
-                if !secs.is_finite() || secs < 0.0 {
-                    return Err(AppError::validation("body.duration_sec", "必须大于等于 0"));
-                }
-            }
-            Some(value)
-        }
-    };
-
     let audio_url = match payload.audio_url.as_ref() {
         None => None,
         Some(None) => Some(None),
         Some(Some(raw)) => Some(validate_media_url("body.audio_url", raw)?),
     };
     let audio_changed = matches!(&audio_url, Some(next) if next != &track.audio_url);
+    let next_duration = if audio_changed {
+        match audio_url.as_ref().and_then(|value| value.as_deref()) {
+            Some(url) => audio_url_duration(&state.settings, "body.audio_url", url).await?,
+            None => None,
+        }
+    } else {
+        None
+    };
 
     // 显式 null 或空数组都会清空标签。
     let tags = payload
@@ -865,7 +842,6 @@ async fn update_track(
     }
     if audio_changed {
         let next_url = audio_url.clone().flatten();
-        let next_duration = duration.unwrap_or(None);
         sqlx::query(
             "UPDATE tracks SET audio_url = ?, file_size = NULL, file_sha256 = NULL, duration_sec = ?, updated_at = ? WHERE id = ?",
         )
@@ -875,13 +851,6 @@ async fn update_track(
         .bind(track.id)
         .execute(&mut *tx)
         .await?;
-    } else if let Some(value) = &duration {
-        sqlx::query("UPDATE tracks SET duration_sec = ?, updated_at = ? WHERE id = ?")
-            .bind(*value)
-            .bind(&now)
-            .bind(track.id)
-            .execute(&mut *tx)
-            .await?;
     }
     if album_changed {
         sqlx::query("UPDATE tracks SET album_id = ?, updated_at = ? WHERE id = ?")

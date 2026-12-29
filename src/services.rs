@@ -309,7 +309,7 @@ pub async fn create_track(
         return Err(AppError::bad_request("歌曲标题不能为空"));
     }
     if let Some(duration) = input.duration_sec {
-        if duration < 0.0 {
+        if !duration.is_finite() || duration < 0.0 {
             return Err(AppError::bad_request("歌曲时长不能为负数"));
         }
     }

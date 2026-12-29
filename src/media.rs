@@ -83,6 +83,8 @@ pub struct SavedUpload {
     pub content_type: Option<String>,
     pub kind: String,
     pub sha256: String,
+    /// 服务端解析出的音频时长（秒）；非音频上传为 None。
+    pub duration_sec: Option<f64>,
 }
 
 fn kind_dir(kind: &str) -> Option<&'static str> {
@@ -243,11 +245,22 @@ pub async fn save_field(
         return Err(AppError::bad_request(format!("{label}内容与扩展名不符")));
     }
 
-    let sha256 = sha256_hasher
+    let sha256: String = sha256_hasher
         .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
+    let duration_sec = if kind == KIND_AUDIO {
+        match crate::audio::probe_audio_duration(&dest).await {
+            Ok(seconds) => Some(seconds),
+            Err(message) => {
+                let _ = tokio::fs::remove_file(&dest).await;
+                return Err(AppError::bad_request(format!("无法解析音频时长：{message}")));
+            }
+        }
+    } else {
+        None
+    };
     tracing::info!("保存上传文件 kind={kind} name={filename} size={size} sha256={sha256}");
     Ok(SavedUpload {
         url: format!("/media/{dir}/{filename}"),
@@ -257,6 +270,7 @@ pub async fn save_field(
         content_type,
         kind: kind.to_string(),
         sha256,
+        duration_sec,
     })
 }
 

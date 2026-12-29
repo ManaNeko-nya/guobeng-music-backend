@@ -1,5 +1,6 @@
 //! Guobeng Music Server 后端：艺人 / 专辑 / 歌曲 / 歌词 / 收藏 / 历史 / 账户。
 
+mod audio;
 mod backup;
 mod cursor;
 mod db;

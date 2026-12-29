@@ -215,14 +215,6 @@ async fn upsert_history(
         .await?,
     };
 
-    // 歌曲时长属于歌曲元数据：仅管理员播放上报时补写。
-    if payload.duration_sec > 0.0 && track.duration_sec.is_none() && user.is_admin() {
-        sqlx::query("UPDATE tracks SET duration_sec = ? WHERE id = ?")
-            .bind(payload.duration_sec.min(24.0 * 3600.0))
-            .bind(track.id)
-            .execute(&mut *tx)
-            .await?;
-    }
     tx.commit().await?;
 
     let row = sqlx::query_as::<_, HistoryRow>(

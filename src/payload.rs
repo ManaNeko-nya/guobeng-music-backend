@@ -271,8 +271,6 @@ pub struct TrackCreate {
     #[serde(default)]
     pub audio_url: Option<String>,
     #[serde(default)]
-    pub duration_sec: Option<f64>,
-    #[serde(default)]
     pub order_index: Option<i64>,
     #[serde(default)]
     pub artist_ids: Vec<i64>,
@@ -296,9 +294,6 @@ pub struct TrackUpdate {
     /// 在目标专辑内的位置（0 起）。不传时换专辑追加到末尾、不换则保持原位。
     #[serde(default)]
     pub order_index: Option<i64>,
-    /// 歌曲时长（秒）；显式 null 表示清空。
-    #[serde(default, deserialize_with = "double_option")]
-    pub duration_sec: Option<Option<f64>>,
     /// 标签；显式 null 或空数组表示清空。
     #[serde(default, deserialize_with = "double_option")]
     pub tags: Option<Option<TagsInput>>,
